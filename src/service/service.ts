@@ -1,11 +1,28 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  open,
+  readFile,
+  rename,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { Store } from '../shared/store.ts';
-import { Router, sendJson, readJsonBody, listen, httpGetBuffer } from '../shared/http.ts';
-import { sha256Buffer, log, parseArgs, nowIso } from '../shared/util.ts';
+import {
+  Router,
+  sendJson,
+  readJsonBody,
+  listen,
+  serveBlobFile,
+  httpDownloadRangeToHandle,
+} from '../shared/http.ts';
+import { sha256File, sha256Buffer, log, parseArgs, nowIso } from '../shared/util.ts';
 import type { ServiceState, VersionManifest } from '../shared/protocol.ts';
+
+/** 续传块大小：单次断线重发的响应体不会超过这一上限（题目要求 ≤ 4 MiB） */
+const CHUNK_SIZE = 4 * 1024 * 1024;
 
 /**
  * 现场本地服务。
@@ -21,12 +38,22 @@ class LocalService {
   private readonly manifestDir: string;
   private readonly id: string;
   private inflight = new Map<string, Promise<void>>();
+  /** 出口统计：按实际写入响应体的字节计数（含被对端中断时已发出的部分） */
+  private servedBytesByHash = new Map<string, number>();
+  /** 入口统计：本服务作为接收方，按哈希累计实际收到的响应体字节（含断线重传） */
+  private receivedBytesByHash = new Map<string, number>();
+  private servedBlobs = 0;
+  private activeTransfers = 0;
+  /** >0 时 P2P 出口每条连接发出该字节数后主动断连（测试用，模拟中途断线） */
+  private readonly failAfterBytes: number;
 
   constructor(
     id: string,
     dataDir: string,
+    failAfterBytes = 0,
   ) {
     this.id = id;
+    this.failAfterBytes = failAfterBytes;
     this.blobDir = join(dataDir, 'blobs');
     this.manifestDir = join(dataDir, 'manifests');
     mkdirSyncAll(this.blobDir, this.manifestDir);
@@ -87,6 +114,48 @@ class LocalService {
     this.store.run('INSERT INTO blobs (hash, size, refs) VALUES (?, ?, 1)', hash, data.length);
   }
 
+  /**
+   * 续传落盘后的入库门控：只有完整收齐且按原哈希校验通过的资源才能
+   * rename 进 blob 目录并写入持有表；校验失败一律删除，外部永远看不到它。
+   */
+  private async finalizeBlob(hash: string, expectedSize: number, partPath: string): Promise<void> {
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      handle = await open(partPath, 'r');
+      const stat = await handle.stat();
+      if (stat.size !== expectedSize) {
+        throw new Error(
+          `incomplete blob ${hash}: got ${stat.size} of ${expectedSize} bytes, refusing to store`,
+        );
+      }
+      const actual = await sha256File(partPath);
+      if (actual !== hash) {
+        throw Object.assign(new Error(`content hash mismatch for ${hash}`), { status: 422 });
+      }
+      const existing = this.store.get<{ refs: number }>(
+        'SELECT refs FROM blobs WHERE hash = ?',
+        hash,
+      );
+      if (existing) {
+        this.store.run('UPDATE blobs SET refs = refs + 1 WHERE hash = ?', hash);
+        await unlink(partPath);
+        return;
+      }
+      await rename(partPath, this.blobPath(hash));
+      this.store.run('INSERT INTO blobs (hash, size, refs) VALUES (?, ?, 1)', hash, expectedSize);
+    } catch (err) {
+      // 未收齐 / 哈希失败：半成品不得对外声明持有，直接清理
+      await unlink(partPath).catch(() => undefined);
+      throw err;
+    } finally {
+      await handle?.close();
+    }
+  }
+
+  private partPath(hash: string): string {
+    return join(this.blobDir, `.part-${hash}`);
+  }
+
   /** 保存版本清单；清单内每个 blob 记一次引用 */
   private async putManifest(manifest: VersionManifest): Promise<void> {
     await this.store.tx(() => {
@@ -130,29 +199,145 @@ class LocalService {
     };
   }
 
-  /** 从候选来源（版本源或其它服务）拉取一个 blob，同哈希并发去重 */
-  private fetchBlob(hash: string, sources: string[]): Promise<void> {
+  /**
+   * 从候选来源（版本源或其它服务）分块续传一个 blob，同哈希并发去重。
+   *
+   * 协议：每块最多 CHUNK_SIZE 字节（4 MiB），用 Range 请求拉取；已收齐并落盘的
+   * 前缀在进程重启 / 来源断线后仍然有效，下一块从落盘偏移继续。任一来源中断
+   * 时自动切换到持有同一哈希的下一个来源，单次断线最多重传当前这一块。
+   * 未收齐 / 哈希校验失败前只存在于 .part 文件，不入库、不对外暴露。
+   */
+  private fetchBlob(hash: string, expectedSize: number, sources: string[]): Promise<void> {
     const existing = this.inflight.get(hash);
     if (existing) return existing;
     const task = (async () => {
+      if (this.store.get('SELECT hash FROM blobs WHERE hash = ?', hash)) return;
+      const part = this.partPath(hash);
       let lastErr: unknown;
       for (const source of sources) {
         try {
-          const { data, status } = await httpGetBuffer(source, `/blobs/${hash}`);
-          if (status !== 200) throw new Error(`blob ${hash} status ${status}`);
-          await this.putBlob(hash, data);
-          log(this.id, `pulled blob ${hash.slice(0, 12)}… from ${shortUrl(source)}`);
+          // 每个来源都重新确认落盘前缀：中断场景前缀保留可续传；
+          // 上一来源哈希失败时 part 已删除，这里重建空文件、回到偏移 0。
+          if (!existsSync(part)) {
+            const touch = await open(part, 'a');
+            await touch.close();
+          }
+          let offset = 0;
+          const partHandle = await open(part, 'r');
+          try {
+            offset = (await partHandle.stat()).size;
+          } finally {
+            await partHandle.close();
+          }
+          // 从该来源逐块续传；连接中断时不重试本来源，直接带着落盘偏移换源
+          const r = await this.streamFromSource(source, hash, part, offset, expectedSize);
+          offset = r.offset;
+          if (r.interrupted) {
+            log(
+              this.id,
+              `blob ${hash.slice(0, 12)}… source ${shortUrl(source)} disconnected at ${offset} B, switching to next holder of same hash`,
+            );
+            continue; // 进入下一个来源，从 offset 续传，已收字节不重发
+          }
+          if (offset < expectedSize) throw new Error(`transfer ended at ${offset}/${expectedSize} B`);
+          // 收齐后按原哈希校验入库；失败会删除 part，由下一个来源从 0 重拉
+          await this.finalizeBlob(hash, expectedSize, part);
+          log(this.id, `pulled blob ${hash.slice(0, 12)}… (${expectedSize} B) with resume, stored by hash`);
           return;
         } catch (err) {
           lastErr = err;
+          const corrupt = err instanceof Error && /hash mismatch/i.test(err.message);
+          log(
+            this.id,
+            corrupt
+              ? `blob ${hash.slice(0, 12)}… failed hash check from ${shortUrl(source)}, discarding and switching source`
+              : `blob ${hash.slice(0, 12)}… transfer from ${shortUrl(source)} interrupted, switching source`,
+          );
+          if (corrupt) await unlink(part).catch(() => undefined);
         }
       }
       throw new Error(
-        `no reachable source for blob ${hash}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+        `no valid source for blob ${hash}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
       );
     })().finally(() => this.inflight.delete(hash));
     this.inflight.set(hash, task);
     return task;
+  }
+
+  /**
+   * 从单个来源续传：逐块 Range 流式拉取，按显式偏移写入 part 文件，返回落盘大小。
+   *
+   * 每轮循环都以 part 文件的**真实大小**作为唯一偏移来源，并据此重新计算一个
+   * ≤ CHUNK_SIZE 的 Range（边界随真实偏移对齐，不固定在旧块起点）。连接在块
+   * 中途断开时 httpDownloadRangeToHandle 抛出，但已写入的字节都在盘上；此时
+   * 直接返回文件真实大小，调用方换源后从该偏移续传。于是：
+   *   - 已完整落盘的字节对应的区间永远不会被再次请求；
+   *   - 单次断线最多重发“中断那一块尚未落盘的尾部”，严格 ≤ 4 MiB。
+   */
+  /**
+   * 从单个来源续传：逐块 Range 流式拉取，按显式偏移写入 part 文件。
+   *
+   * 每轮以 part 文件真实大小作为唯一偏移，请求一个 ≤ CHUNK_SIZE 的 Range。
+   * 一旦该来源的连接中断（含块中途断线），立即停止重试**这个来源**并返回
+   * 当前落盘大小与 interrupted=true，由 fetchBlob 切换到下一个持有同一哈希的
+   * 来源——已落盘字节对应的区间不会被再次请求，单次断线额外重传严格 ≤ 4 MiB。
+   * 正常收齐则返回 expectedSize 与 interrupted=false。
+   */
+  private async streamFromSource(
+    source: string,
+    hash: string,
+    part: string,
+    startOffset: number,
+    expectedSize: number,
+  ): Promise<{ offset: number; interrupted: boolean }> {
+    // r+：随机读写，写入位置完全由显式偏移决定
+    const handle = await open(part, 'r+');
+    try {
+      let offset = startOffset;
+      while (offset < expectedSize) {
+        const end = Math.min(offset + CHUNK_SIZE, expectedSize) - 1;
+        let interrupted = false;
+        let result: Awaited<ReturnType<typeof httpDownloadRangeToHandle>>;
+        try {
+          result = await httpDownloadRangeToHandle(
+            source,
+            `/blobs/${hash}`,
+            offset,
+            end,
+            handle,
+            (n) =>
+              this.receivedBytesByHash.set(
+                hash,
+                (this.receivedBytesByHash.get(hash) ?? 0) + n,
+              ),
+          );
+        } catch (err) {
+          // 连接中断：不再重试本来源，带着真实落盘偏移返回，让上层换源
+          interrupted = true;
+          const st = await handle.stat();
+          log(
+            this.id,
+            `blob ${hash.slice(0, 12)}… connection to ${shortUrl(source)} dropped at ${st.size} B`,
+          );
+          return { offset: st.size, interrupted };
+        }
+        if (result.status !== 206 && result.status !== 200) {
+          throw new Error(`blob ${hash} status ${result.status}`);
+        }
+        if (result.fullSize !== undefined && result.fullSize !== expectedSize) {
+          throw new Error(`source size ${result.fullSize} != expected ${expectedSize} for ${hash}`);
+        }
+        if (result.status === 200 && offset !== 0) {
+          throw new Error(`source ${shortUrl(source)} ignored Range at offset ${offset}`);
+        }
+        const st = await handle.stat();
+        if (st.size <= offset) throw new Error(`no progress from ${shortUrl(source)} at ${offset}`);
+        offset = st.size;
+      }
+      return { offset, interrupted: false };
+    } finally {
+      await handle.close();
+    }
   }
 
   router(): Router {
@@ -199,19 +384,47 @@ class LocalService {
       sendJson(res, 200, manifest);
     });
 
-    /** P2P 出口：其它服务按哈希拉取本服务持有的资源 */
+    /**
+     * P2P 出口：其它服务按哈希拉取本服务持有的资源。
+     * 只有通过哈希校验、已入库的 blob 可被拉取；.part 半成品不在持有表中，
+     * 因此未收齐 / 校验失败的资源不可能对外声明持有或供其它服务拉取。
+     * 支持 Range，供对端断线续传；流式发送，大资源不整份进内存。
+     */
     router.add('GET', '/blobs/:hash', async (_req, res, _url, params) => {
-      const row = this.store.get<{ hash: string }>(
-        'SELECT hash FROM blobs WHERE hash = ?',
+      const row = this.store.get<{ hash: string; size: number }>(
+        'SELECT hash, size FROM blobs WHERE hash = ?',
         params.hash,
       );
       if (!row) return sendJson(res, 404, { error: `blob ${params.hash} not held` });
-      const data = await readFile(this.blobPath(params.hash!));
-      res.writeHead(200, {
-        'content-type': 'application/octet-stream',
-        'content-length': data.length,
+      const file = this.blobPath(row.hash);
+      if (!existsSync(file)) return sendJson(res, 404, { error: `blob ${row.hash} missing on disk` });
+      this.activeTransfers++;
+      const countBytes = (n: number): void => {
+        this.servedBytesByHash.set(row.hash, (this.servedBytesByHash.get(row.hash) ?? 0) + n);
+      };
+      try {
+        serveBlobFile(res, file, row.size, {
+          onBytes: countBytes,
+          hash: row.hash,
+          abortAfterBytes: this.failAfterBytes > 0 ? this.failAfterBytes : undefined,
+        });
+        res.on('finish', () => this.servedBlobs++);
+      } finally {
+        res.on('close', () => this.activeTransfers--);
+      }
+    });
+
+    /** 收发统计：出口按实发字节、入口按实收字节（含断线重传），用于核算额外重传量 */
+    router.add('GET', '/stats', async (_req, res) => {
+      sendJson(res, 200, {
+        id: this.id,
+        activeTransfers: this.activeTransfers,
+        servedBlobs: this.servedBlobs,
+        servedBytes: [...this.servedBytesByHash.values()].reduce((a, b) => a + b, 0),
+        servedBytesByHash: Object.fromEntries(this.servedBytesByHash),
+        receivedBytes: [...this.receivedBytesByHash.values()].reduce((a, b) => a + b, 0),
+        receivedBytesByHash: Object.fromEntries(this.receivedBytesByHash),
       });
-      res.end(data);
     });
 
     /**
@@ -231,11 +444,13 @@ class LocalService {
         this.store.all<{ hash: string }>('SELECT hash FROM blobs').map((r) => r.hash),
       );
       const missing = manifest.blobs
-        .map((b) => b.hash)
-        .filter((h, i, arr) => arr.indexOf(h) === i && !held.has(h));
+        .filter((b, i, arr) => arr.findIndex((x) => x.hash === b.hash) === i && !held.has(b.hash));
       if (missing.length > 0) {
-        await Promise.all(missing.map((h) => this.fetchBlob(h, sources)));
+        await Promise.all(
+          missing.map((b) => this.fetchBlob(b.hash, b.size, sources)),
+        );
       }
+      const fetchedHashes = missing.map((b) => b.hash);
       await this.putManifest(manifest);
       const before = this.activeVersion();
       this.store.run(
@@ -251,7 +466,7 @@ class LocalService {
       );
       sendJson(res, 200, {
         ok: true,
-        fetchedHashes: missing,
+        fetchedHashes,
         activeVersion: after.activeVersion,
         state: after,
       });
@@ -321,8 +536,9 @@ async function main(): Promise<void> {
   const id = String(args.id ?? 'svc');
   const port = Number(args.port ?? 0);
   const dataDir = String(args['data-dir'] ?? `data/${id}`);
+  const failAfterBytes = Number(args['fail-after-bytes'] ?? 0);
   // 注意：不清理 dataDir —— 服务重启后必须仍然持有原资源与生效版本
-  const service = new LocalService(id, dataDir);
+  const service = new LocalService(id, dataDir, failAfterBytes);
   const server = service.server();
   await listen(server, port);
   const realPort = (server.address() as { port: number }).port;

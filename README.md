@@ -25,6 +25,11 @@
 | 控制进程重启后接着原进度跑 | 全部编排状态在 SQLite；引擎循环无状态，重启后从库中重建并继续 |
 | 重启前暂停的仍保持暂停 | `paused` 落库，重启不重置 |
 | 下次发布前可回退；部分生效、源离线也能回退 | 每台服务记录发布前实际版本为基线；回退只在本机切回旧清单，blob 不 GC，全程不访问版本源 |
+| 大资源传输中断后切到持有同一哈希的现场服务续传 | blob 按 4 MiB 分块用 Range 拉取，已收前缀落盘 `.part-<hash>`；任一来源断连即切到来源列表里下一个同哈希持有者，从真实落盘偏移续传 |
+| 单次断线额外重传 ≤ 4 MiB | 续传起点是文件真实大小，已完整落盘的字节对应区间永不重发；最坏只补发中断那一块的尾部（≤ 4 MiB） |
+| 未收齐 / 哈希失败的资源不对外声明持有、不可拉取或激活 | 半成品只存在于 `.part`，不进持有表、不在 P2P 出口；收齐后流式哈希校验通过才 rename 入库，失败即删除并换源重拉 |
+| 续传完成按原哈希入库，可发布可复用 | 入库 key 仍是 sha256，与正常拉取的 blob 无差别，可被其它服务按哈希拉取、纳入发布并激活 |
+| 并发两路 128 MiB 传输峰值 RSS 增量 ≤ 64 MiB | 收发两端均流式（`createReadStream` + 原生 http 流动模式 + 显式偏移落盘），内存只保留小块缓冲，不整份缓冲资源 |
 
 ## 目录结构
 
@@ -73,6 +78,44 @@ npm test           # 等价于 node --no-warnings src/cli/demo.ts
 
 子进程日志默认静默（仅异常退出时打印尾部日志）；需要观察逐 blob 传输等
 细节时加 `VERBOSE=1 npm test`。
+
+## 一条命令验证大资源断线换源续传
+
+```bash
+npm run resume-test   # 等价 node --no-warnings src/cli/resume-demo.ts
+```
+
+该命令在本机约 **12–15 秒**完成（预算 80 秒），自动生成两份各 **128 MiB**、
+哈希不同的资源，并拉起版本源、正常 holder、故障 holder 与多台接收服务，
+输出 15 项 `✅/❌` 检查，覆盖：
+
+1. **两路并发**：两台接收进程各自同时拉两份 128 MiB（全组两路大资源并发）
+2. **块中途断线 + 换源**：版本源在每条连接发出 1.25 MiB（非 4 MiB 块对齐）后
+   主动断连，接收端切到持有同一哈希的 holder，从真实落盘偏移续传完成
+3. **多次断线链**：来源顺序 `故障源 → 故障 holder → 正常 holder`，连续两次
+   换源仍按原哈希收齐，证明每次断线都受限，而非只有第一次
+4. **额外重传字节**：服务端按“实际写入响应体的字节”统计（`/stats` 的
+   `servedBytesByHash`），接收端按“实收字节 − 资源大小”核算，断言每次断线
+   额外重传 ≤ **4 MiB**（当前实现断点前缀零重发，实测为 0 B）
+5. **门控**：传输中 `.part` 半成品不进持有表、`/state` 不声明持有、P2P 出口
+   返回 404、不能激活；哈希损坏来源的内容被拒绝并换源取回正确副本
+6. **入库与复用**：收齐后流式哈希校验通过才按原哈希 rename 入库，可激活、
+   可被第三台服务按哈希拉取复用
+7. **峰值 RSS**：用 `/proc/<pid>/status` 的 `VmHWM` 相对空闲基线测量版本源与
+   每个参与收发的服务进程，断言增量 ≤ **64 MiB**（实测接收端约 36 MiB）
+
+### 续传协议要点
+
+- 客户端把资源按固定 `CHUNK_SIZE = 4 MiB` 分块，用 `Range: bytes=a-b` 拉取，
+  响应体经原生 `node:http` 流动模式小块写入 `.part-<hash>` 的**显式偏移**
+  （`FileHandle.write(.., offset)`），不在内存聚合整份资源
+- 连接中断（含对端 `destroy` 触发的 `aborted`/未完成 `close`）立即作为错误上
+  抛，已落盘字节保留；该来源不再重试，直接切换来源列表中下一个同哈希持有者
+- 续传起点永远是 part 文件的真实大小，因此已收区间不会被重复请求；收齐后
+  `sha256` 流式校验，通过才入库，失败删除 part 并从偏移 0 换源重拉
+- 版本源与现场服务的 blob 出口都支持 Range（206）与整文件（200），共用
+  `serveBlobFile`；`--fail-after-bytes=N` 可让出口在发出 N 字节后主动断连，
+  用于确定性地制造断线
 
 ## 手工启动与操作
 
@@ -136,9 +179,10 @@ node --no-warnings src/cli/controller.ts --port=8080 \
 | `POST /releases` | 创建发布 `{targetVersion, batchOrder:[{batch, serviceIds}]}` |
 | `GET  /releases` / `GET /releases/:id` | 发布列表 / 详细进度（含事件流与实时缺失哈希） |
 | `POST /releases/:id/pause` `/resume` `/rollback` | 暂停、恢复、回退 |
-| 服务端 `POST /pull-and-activate` | 给清单+候选来源，服务自行补 blob 并原子激活（幂等） |
-| 服务端 `GET  /blobs/:hash` | P2P 资源出口 |
-| 版本源 `GET /manifests/:version`、`GET /blobs/:hash`、`GET /stats` | 清单、资源、带宽统计 |
+| 服务端 `POST /pull-and-activate` | 给清单+候选来源，服务自行分块续传补齐 blob 并原子激活（幂等） |
+| 服务端 `GET  /blobs/:hash` | P2P 资源出口，支持 `Range`（206）续传，半成品哈希返回 404 |
+| 服务端 `GET  /stats` | 收发字节统计：`servedBytesByHash`（实发）、`receivedBytesByHash`（实收，含重传） |
+| 版本源 `GET /manifests/:version`、`GET /blobs/:hash`、`GET /stats` | 清单、资源（支持 Range）、按哈希带宽统计；`--fail-after-bytes` 可注入确定性断线 |
 
 ## 关键设计说明
 
