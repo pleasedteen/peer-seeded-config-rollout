@@ -1,0 +1,20 @@
+{
+  "version": "v2",
+  "blobs": [
+    {
+      "path": "config/app.yaml",
+      "hash": "37ea20eddfa642747ef9a547e29846848a1e1859f2057014668ce3279bc3bac8",
+      "size": 4096
+    },
+    {
+      "path": "config/db.yaml",
+      "hash": "a2ea524ac71d0ff647d69416c35970190d49856ec4623a8ecb0084320ca42794",
+      "size": 4096
+    },
+    {
+      "path": "v2-note.txt",
+      "hash": "c53f4d95808b3260fd312480b705e4931e5b78fe4c6df5d7caa8c9da6df775b5",
+      "size": 2048
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "batch-release-tool",
+  "version": "1.0.0",
+  "description": "分批发布工具：内容寻址资源复用、服务间互传、批次门、暂停/恢复、重启接续、离线回退",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "fixtures": "node --no-warnings src/cli/generate-fixtures.ts",
+    "test": "node --no-warnings src/cli/demo.ts",
+    "demo": "node --no-warnings src/cli/demo.ts",
+    "typecheck": "tsc --noEmit",
+    "source": "node --no-warnings src/source/source.ts",
+    "service": "node --no-warnings src/service/service.ts",
+    "controller": "node --no-warnings src/cli/controller.ts",
+    "seed": "node --no-warnings src/cli/seed.ts",
+    "ops": "node --no-warnings src/cli/ops.ts"
+  },
+  "keywords": [
+    "deployment",
+    "rollout",
+    "p2p",
+    "content-addressable",
+    "sqlite"
+  ],
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

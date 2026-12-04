@@ -1,0 +1,32 @@
+[
+  {
+    "id": "svc-1",
+    "baseUrl": "http://127.0.0.1:8201",
+    "initialVersion": "v1",
+    "dataDir": "data/svc-1"
+  },
+  {
+    "id": "svc-2",
+    "baseUrl": "http://127.0.0.1:8202",
+    "initialVersion": "v2",
+    "dataDir": "data/svc-2"
+  },
+  {
+    "id": "svc-3",
+    "baseUrl": "http://127.0.0.1:8203",
+    "initialVersion": "v1",
+    "dataDir": "data/svc-3"
+  },
+  {
+    "id": "svc-4",
+    "baseUrl": "http://127.0.0.1:8204",
+    "initialVersion": "v2",
+    "dataDir": "data/svc-4"
+  },
+  {
+    "id": "svc-5",
+    "baseUrl": "http://127.0.0.1:8205",
+    "initialVersion": "v1",
+    "dataDir": "data/svc-5"
+  }
+]
