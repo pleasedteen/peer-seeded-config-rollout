@@ -37,6 +37,7 @@ interface BatchRow {
   ord: number;
   status: BatchStatus;
   admitted: number;
+  was_effective: number;
 }
 
 /**
@@ -50,6 +51,15 @@ export class ReleaseEngine {
   private readonly store: Store;
   private readonly getSourceUrl: () => string | null;
   private readonly tickIntervalMs: number;
+  /** 门控等待事件去重：key = 批次DB id + 完整原因消息 */
+  private lastGateWait = new Map<string, string>();
+  /**
+   * 每台服务在途的 /prepare 请求。慢链路上单次备料可能耗时十几秒，
+   * 若在 tick 里 await 它，批次汇总与切换门都会被拖住；改为“发起后不等待”，
+   * 后台请求结束自行落库，后续 tick 只通过服务 /state 做快速 reconcile。
+   * key = serviceId
+   */
+  private prepareInFlight = new Map<string, Promise<void>>();
 
   constructor(
     store: Store,
@@ -248,6 +258,8 @@ export class ReleaseEngine {
 
     // 2) 放行规则：首批总是可放行；后续批次仅在前一批已 EFFECTIVE 时放行。
     //    暂停只挡住“新批次放行”，已放行的批次不受影响。
+    //    注意：放行只决定“能否切换”，资源准备（第 3 步）对所有批次一视同仁，
+    //    因此后续批次在前一批生效前就能通过现有现场服务直传备料。
     for (let i = 0; i < batches.length; i++) {
       const batch = batches[i]!;
       if (batch.admitted) continue;
@@ -265,19 +277,36 @@ export class ReleaseEngine {
       batch.status = 'PREPARING';
     }
 
-    // 3) 已放行批次准备资源（版本源断开时，候选来源只包含能联络到的服务）
+    // 3) 全批次备料：不受放行/门控/暂停限制。版本源断开时，候选来源只包含
+    //    能联络到的服务。备料只拉 blob、存清单，绝不切换服务生效版本。
+    //    慢链路的 /prepare 可能很久才返回，因此“发起即走”、不在 tick 里等待；
+    //    请求结束后由 reconcile 依据服务真实 /state 推进 READY，批次汇总与切换
+    //    门始终能在每个 tick 快速运行，首批不会被后批的慢传拖住。
     const sourceUrl = this.getSourceUrl();
-    for (const batch of batches.filter((b) => b.admitted && b.status !== 'EFFECTIVE')) {
-      const members = rServices.filter((rs) => rs.batch_id === batch.id);
-      await Promise.all(
-        members.map((rs) =>
-          this.ensurePrepared(release.id, rs, services, stateByService, manifest, sourceUrl),
-        ),
-      );
+    for (const rs of rServices) {
+      if (rs.status === 'ACTIVE' || rs.status === 'ROLLED_BACK') continue;
+      if (this.prepareInFlight.has(rs.service_id)) continue; // 该服务已有备料请求在途
+      const task = this.ensurePrepared(release.id, rs, services, stateByService, manifest, sourceUrl)
+        .catch((err) =>
+          this.event(
+            release.id,
+            'FETCH_RETRY',
+            `${rs.service_id} prepare failed, will retry: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        )
+        .finally(() => this.prepareInFlight.delete(rs.service_id));
+      this.prepareInFlight.set(rs.service_id, task);
     }
 
-    // 4) 批次汇总：全部 READY/ACTIVE => READY；全部 ACTIVE => EFFECTIVE
-    for (const batch of batches.filter((b) => b.admitted && b.status !== 'EFFECTIVE')) {
+    // 4) 批次汇总：全部 READY/ACTIVE => READY；全部 ACTIVE => EFFECTIVE。
+    //    只对已放行批次做状态推进；未放行批次即使资源已备齐也保持 WAITING。
+    //    已 EFFECTIVE 的批次同样参与汇总——任一成员退回旧版即自动降级，
+    //    从而把后续批次的切换门重新关上。
+    const freshBatches = this.store
+      .all<BatchRow>('SELECT * FROM batches WHERE release_id = ? ORDER BY ord', release.id)
+      .sort((a, b) => a.ord - b.ord);
+    for (const batch of freshBatches) {
+      if (!batch.admitted) continue;
       const members = this.store.all<RServiceRow>(
         'SELECT * FROM release_services WHERE release_id = ? AND batch_id = ?',
         release.id,
@@ -286,30 +315,59 @@ export class ReleaseEngine {
       const allActive = members.every((m) => m.status === 'ACTIVE');
       const allReady = members.every((m) => m.status === 'READY' || m.status === 'ACTIVE');
       const nextStatus: BatchStatus = allActive ? 'EFFECTIVE' : allReady ? 'READY' : 'PREPARING';
-      if (nextStatus !== batch.status) {
+      // 首次到达 EFFECTIVE 时落 was_effective 标记，之后即使降级也保留，
+      // 用于区分“正向推进”与“曾生效后退回”：退回批次不允许控制器强制重激活。
+      if (nextStatus === 'EFFECTIVE' && batch.was_effective !== 1) {
+        this.store.run('UPDATE batches SET status = ?, was_effective = 1 WHERE id = ?', nextStatus, batch.id);
+        batch.was_effective = 1;
+        this.event(release.id, 'BATCH_EFFECTIVE', `batch ${batch.batch_name} -> ${nextStatus}`);
+      } else if (nextStatus !== batch.status) {
         this.store.run('UPDATE batches SET status = ? WHERE id = ?', nextStatus, batch.id);
         this.event(
           release.id,
-          nextStatus === 'EFFECTIVE' ? 'BATCH_EFFECTIVE' : 'BATCH_READY',
+          nextStatus === 'EFFECTIVE' ? 'BATCH_EFFECTIVE' : nextStatus === 'READY' ? 'BATCH_READY' : 'BATCH_REGRESSED',
           `batch ${batch.batch_name} -> ${nextStatus}`,
         );
       }
     }
 
-    // 5) 切换门：上一批全部生效后，下一批才能切换（首批资源备齐即可切）
-    const fresh = this.store
+    // 5) 切换门：首批资源备齐即可切；后续批次切换前必须重新核对前一批各节点
+    //    的“实际”版本（失联或退回旧版就等待），核对通过后按原顺序继续。
+    //    先在“任何激活之前”采集一次全量实时快照，本 tick 的复核都基于它，
+    //    避免同 tick 内先激活把退回节点修复、让后批复核提前通过。
+    const gateSnapshot = await this.snapshotStates(services);
+    const gateBatches = this.store
       .all<BatchRow>('SELECT * FROM batches WHERE release_id = ? ORDER BY ord', release.id)
       .sort((a, b) => a.ord - b.ord);
-    for (let i = 0; i < fresh.length; i++) {
-      const batch = fresh[i]!;
-      if (batch.status !== 'READY') continue;
-      const prev = i === 0 ? undefined : fresh[i - 1];
-      if (prev && prev.status !== 'EFFECTIVE') continue;
-      await this.activateBatch(release, batch, manifest, sourceUrl, services, stateByService);
+    for (let i = 0; i < gateBatches.length; i++) {
+      const batch = gateBatches[i]!;
+      if (!batch.admitted || batch.status !== 'READY') continue;
+      const prev = i === 0 ? undefined : gateBatches[i - 1];
+      if (prev) {
+        const verdict = this.verifyBatchLive(release, prev, gateSnapshot);
+        if (verdict !== null) {
+          this.gateWaitEvent(release.id, batch.id, `${batch.batch_name} switch held: ${verdict}`);
+          continue; // 不切换，下一轮 tick 重新核对
+        }
+      }
+      // 曾生效后又退回的批次：控制器不强制重激活，等待节点自己回到目标版本
+      // （运维修复 / 带数据重启），避免把人为退回在同一轮静默撤销。
+      if (batch.was_effective === 1) {
+        this.gateWaitEvent(
+          release.id,
+          batch.id,
+          `${batch.batch_name} switch held: batch previously regressed; waiting for its nodes to return to ${release.target_version}`,
+        );
+        continue;
+      }
+      for (const k of this.lastGateWait.keys()) {
+        if (k.startsWith(`${batch.id}::`)) this.lastGateWait.delete(k);
+      }
+      await this.activateBatch(release, batch, manifest, services);
     }
 
     // 6) 完成判定
-    const terminal = fresh.every((b) => b.status === 'EFFECTIVE');
+    const terminal = gateBatches.every((b) => b.status === 'EFFECTIVE');
     if (terminal) {
       await this.store.tx(() => {
         this.store.run(
@@ -355,7 +413,9 @@ export class ReleaseEngine {
       let next: ReleaseServiceStatus = rs.status;
       if (rs.status === 'ROLLED_BACK') next = 'ROLLED_BACK';
       else if (isTarget) next = 'ACTIVE';
-      else if (hasAll) next = rs.status === 'ACTIVE' ? 'ACTIVE' : 'READY';
+      // 退回旧版的服务不再保持 ACTIVE：资源仍齐则回到 READY（等待再次切换），
+      // 否则回到 PREPARING。批次汇总随之降级，后续批次的切换门自动关上。
+      else if (hasAll) next = 'READY';
       else next = 'PREPARING';
       if (next !== rs.status || state.activeVersion !== rs.active_version) {
         this.store.run(
@@ -375,9 +435,9 @@ export class ReleaseEngine {
   }
 
   /**
-   * 让单台服务备齐目标资源并切换：
+   * 让单台服务备齐目标资源（只备料、不切换）：
    * 候选来源顺序 = 已持有相关资源的其它服务（P2P，先试） + 版本源（最后兜底）。
-   * 服务自己做去重与原子激活，控制器这层失败就留给下一轮 tick 重试。
+   * 服务自己做去重；控制器这层失败就留给下一轮 tick 重试。
    */
   private async ensurePrepared(
     releaseId: number,
@@ -387,7 +447,6 @@ export class ReleaseEngine {
     manifest: VersionManifest,
     sourceUrl: string | null,
   ): Promise<void> {
-    if (rs.status === 'ACTIVE' || rs.status === 'ROLLED_BACK') return;
     const self = services.find((s) => s.id === rs.service_id);
     if (!self) return;
     const selfState = states.get(rs.service_id);
@@ -397,16 +456,7 @@ export class ReleaseEngine {
     const missing = manifest.blobs
       .map((b) => b.hash)
       .filter((h, i, arr) => arr.indexOf(h) === i && !held.has(h));
-    if (missing.length === 0 && rs.status === 'PREPARING') {
-      this.store.run(
-        "UPDATE release_services SET status = 'READY' WHERE release_id = ? AND service_id = ?",
-        releaseId,
-        rs.service_id,
-      );
-      rs.status = 'READY';
-      this.event(releaseId, 'SERVICE_READY', `${rs.service_id} holds every target resource`);
-      return;
-    }
+    if (missing.length === 0) return; // 已备齐：READY 推进交给每轮 reconcile
 
     // 能联络到、且确实持有缺失资源的服务，才进入 P2P 候选列表
     const peerSources: string[] = [];
@@ -426,72 +476,86 @@ export class ReleaseEngine {
       );
       return;
     }
-    try {
-      const result = (await httpJson('POST', self.baseUrl, '/pull-and-activate', {
-        manifest,
-        sources,
-      })) as { fetchedHashes: string[]; activeVersion: string | null; state: ServiceState };
-      const fetched = result.fetchedHashes ?? [];
-      if (fetched.length > 0) {
-        this.event(
-          releaseId,
-          'BLOB_FETCHED',
-          `${rs.service_id} fetched ${fetched.length} blob(s) ` +
-            `[${fetched.map((h) => h.slice(0, 8)).join(', ')}] via ` +
-            (sourceUrl
-              ? `${peerSources.length} peer candidate(s) + source fallback`
-              : 'peers only (source offline)'),
-        );
-      }
-      const nowHeld = new Set(result.state.blobs.map((b) => b.hash));
-      const hasAll = manifest.blobs.every((b) => nowHeld.has(b.hash));
-      if (hasAll && result.activeVersion === manifest.version) {
-        this.store.run(
-          "UPDATE release_services SET status = 'ACTIVE', active_version = ? WHERE release_id = ? AND service_id = ?",
-          result.activeVersion,
-          releaseId,
-          rs.service_id,
-        );
-      } else if (hasAll) {
-        this.store.run(
-          "UPDATE release_services SET status = 'READY' WHERE release_id = ? AND service_id = ?",
-          releaseId,
-          rs.service_id,
-        );
-      }
-    } catch (err) {
+    // /prepare 只拉 blob + 存清单，active 版本保持不变；状态推进由 reconcile 处理
+    const result = (await httpJson('POST', self.baseUrl, '/prepare', {
+      manifest,
+      sources,
+    })) as { fetchedHashes: string[]; activeVersion: string | null; state: ServiceState };
+    const fetched = result.fetchedHashes ?? [];
+    if (fetched.length > 0) {
       this.event(
         releaseId,
-        'FETCH_RETRY',
-        `${rs.service_id} prepare failed, will retry: ${err instanceof Error ? err.message : String(err)}`,
+        'BLOB_FETCHED',
+        `${rs.service_id} staged ${fetched.length} blob(s) ` +
+          `[${fetched.map((h) => h.slice(0, 8)).join(', ')}] via ` +
+          (sourceUrl
+            ? `${peerSources.length} peer candidate(s) + source fallback`
+            : 'peers only (source offline)'),
       );
     }
   }
 
-  /** 切换门放行后，让整批服务激活目标版本（已激活的服务端自行幂等处理） */
+  /** 门控等待事件去重：同一条完整原因只记一次，原因变化（失联 -> 退回旧版）会产生新事件 */
+  private gateWaitEvent(releaseId: number, batchDbId: number, message: string): void {
+    const key = `${batchDbId}::${message}`;
+    if (this.lastGateWait.has(key)) return;
+    // 该批次上一条等待原因已失效，清掉旧记录
+    for (const k of this.lastGateWait.keys()) {
+      if (k.startsWith(`${batchDbId}::`)) this.lastGateWait.delete(k);
+    }
+    this.lastGateWait.set(key, message);
+    this.event(releaseId, 'GATE_WAIT', message);
+  }
+
+  /**
+   * 切换前复核前一批每个节点的“实际”版本。
+   * 复核依据是本 tick 门控阶段开始时、在“任何激活之前”采集的一次实时快照
+   * （liveSnapshot）：这样本 tick 内先放行的批次即便把退回节点重新激活，
+   * 也不会让同 tick 后批的复核“提前通过”，退回/失联状态至少稳定呈现一个 tick。
+   * 返回 null 表示全部核对通过；否则返回阻碍原因（某节点失联 / 已退回旧版）。
+   */
+  private verifyBatchLive(
+    release: ReleaseRow,
+    prevBatch: BatchRow,
+    liveSnapshot: Map<string, ServiceState>,
+  ): string | null {
+    const members = this.store.all<RServiceRow>(
+      'SELECT * FROM release_services WHERE release_id = ? AND batch_id = ?',
+      release.id,
+      prevBatch.id,
+    );
+    const reasons: string[] = [];
+    for (const rs of members) {
+      const state = liveSnapshot.get(rs.service_id);
+      if (!state) {
+        reasons.push(`${rs.service_id} unreachable`);
+        continue;
+      }
+      if (state.activeVersion !== release.target_version) {
+        reasons.push(`${rs.service_id} reverted to ${state.activeVersion ?? '∅'}`);
+      }
+    }
+    if (reasons.length === 0) return null;
+    return `previous batch ${prevBatch.batch_name} verification failed: ${reasons.join('; ')}`;
+  }
+
+  /** 切换门放行后，让整批服务原子激活目标版本（已激活的服务端自行幂等处理） */
   private async activateBatch(
     release: ReleaseRow,
     batch: BatchRow,
     manifest: VersionManifest,
-    sourceUrl: string | null,
     services: ServiceRegistryEntry[],
-    states: Map<string, ServiceState>,
   ): Promise<void> {
     const members = this.store.all<RServiceRow>(
       'SELECT * FROM release_services WHERE release_id = ? AND batch_id = ?',
       release.id,
       batch.id,
     );
-    const peerSources = services
-      .filter((s) => states.has(s.id))
-      .map((s) => s.baseUrl);
-    const sources = sourceUrl ? [...peerSources, sourceUrl] : peerSources;
     const results = await Promise.allSettled(
       members.map(async (rs) => {
         const svc = services.find((s) => s.id === rs.service_id)!;
-        const result = (await httpJson('POST', svc.baseUrl, '/pull-and-activate', {
-          manifest,
-          sources,
+        const result = (await httpJson('POST', svc.baseUrl, '/activate', {
+          version: manifest.version,
         })) as { activeVersion: string | null };
         return { rs, activeVersion: result.activeVersion };
       }),

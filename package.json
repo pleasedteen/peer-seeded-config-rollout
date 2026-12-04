@@ -10,6 +10,7 @@
     "fixtures": "node --no-warnings src/cli/generate-fixtures.ts",
     "test": "node --no-warnings src/cli/demo.ts",
     "demo": "node --no-warnings src/cli/demo.ts",
+    "gate-demo": "node --no-warnings src/cli/gate-demo.ts",
     "typecheck": "tsc --noEmit",
     "source": "node --no-warnings src/source/source.ts",
     "service": "node --no-warnings src/service/service.ts",

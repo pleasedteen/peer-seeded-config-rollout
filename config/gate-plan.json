@@ -1,0 +1,25 @@
+{
+  "targetVersion": "v4",
+  "batchOrder": [
+    {
+      "batch": "batch-1",
+      "serviceIds": [
+        "svc-1",
+        "svc-2"
+      ]
+    },
+    {
+      "batch": "batch-2",
+      "serviceIds": [
+        "svc-3",
+        "svc-4"
+      ]
+    },
+    {
+      "batch": "batch-3",
+      "serviceIds": [
+        "svc-5"
+      ]
+    }
+  ]
+}

@@ -52,6 +52,16 @@ const FEATURE_B = blobContent(
   16384,
 );
 
+// v4 独有资源：数量刻意做多，慢链路下后续批次的备料会持续较久，
+// 便于演示“首批已切换、后批仍在慢传”以及 P2P 互传补齐。
+const V4_MODULES: Buffer[] = Array.from({ length: 8 }, (_, i) =>
+  blobContent(
+    `module-${i + 1}.conf`,
+    `module:\n  id: ${i + 1}\n  version: v4\n  staged: before-activation\n`,
+    8192,
+  ),
+);
+
 function manifestOf(version: string, files: [string, Buffer][]): VersionManifest {
   const blobs: BlobInfo[] = files.map(([path, data]) => ({
     path,
@@ -78,6 +88,11 @@ const VERSIONS: Record<string, [string, Buffer][]> = {
     ['config/db.yaml', DB_YAML],
     ['features/feature-a.conf', FEATURE_A],
     ['features/feature-b.conf', FEATURE_B],
+  ],
+  'v4': [
+    ['config/app.yaml', APP_YAML],
+    ['config/db.yaml', DB_YAML],
+    ...V4_MODULES.map((data, i) => [`modules/module-${i + 1}.conf`, data] as [string, Buffer]),
   ],
 };
 
@@ -116,6 +131,14 @@ async function main(): Promise<void> {
   ];
   await writeFile(join(ROOT, 'services.json'), JSON.stringify(services, null, 2) + '\n');
 
+  // 门控演示使用独立端口/数据目录，避免与手工演示或 npm test 的进程冲突
+  const gateServices = services.map((s) => ({
+    ...s,
+    baseUrl: `http://127.0.0.1:${8210 + Number(s.id.split('-')[1])}`,
+    dataDir: `data/gate-demo/${s.id}`,
+  }));
+  await writeFile(join(ROOT, 'gate-services.json'), JSON.stringify(gateServices, null, 2) + '\n');
+
   const plan = {
     targetVersion: 'v3',
     batchOrder: [
@@ -125,6 +148,17 @@ async function main(): Promise<void> {
     ],
   };
   await writeFile(join(ROOT, 'release-plan.json'), JSON.stringify(plan, null, 2) + '\n');
+
+  // 门控演示（慢传 / 前批退回旧版 / 暂停后重启）使用的 v4 三批计划
+  const gatePlan = {
+    targetVersion: 'v4',
+    batchOrder: [
+      { batch: 'batch-1', serviceIds: ['svc-1', 'svc-2'] },
+      { batch: 'batch-2', serviceIds: ['svc-3', 'svc-4'] },
+      { batch: 'batch-3', serviceIds: ['svc-5'] },
+    ],
+  };
+  await writeFile(join(ROOT, 'gate-plan.json'), JSON.stringify(gatePlan, null, 2) + '\n');
 
   const existingBlobs = await readdir(BLOB_DIR);
   console.log(`\n${existingBlobs.length} unique blobs stored in ${BLOB_DIR}`);

@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { Store } from '../shared/store.ts';
 import { Router, sendJson, readJsonBody, listen, httpGetBuffer } from '../shared/http.ts';
-import { sha256Buffer, log, parseArgs, nowIso } from '../shared/util.ts';
+import { sha256Buffer, log, parseArgs, nowIso, sleep } from '../shared/util.ts';
 import type { ServiceState, VersionManifest } from '../shared/protocol.ts';
 
 /**
@@ -20,13 +20,21 @@ class LocalService {
   private readonly blobDir: string;
   private readonly manifestDir: string;
   private readonly id: string;
+  private readonly fetchDelayMs: number;
+  private readonly fetchConcurrency: number;
   private inflight = new Map<string, Promise<void>>();
+  private fetchSlots = 0;
+  private fetchWaiters: Array<() => void> = [];
 
   constructor(
     id: string,
     dataDir: string,
+    fetchDelayMs = 0,
+    fetchConcurrency = 0, // 0 = 不限并发；>0 时拉取按该并发度排队（模拟慢链路）
   ) {
     this.id = id;
+    this.fetchDelayMs = fetchDelayMs;
+    this.fetchConcurrency = fetchConcurrency;
     this.blobDir = join(dataDir, 'blobs');
     this.manifestDir = join(dataDir, 'manifests');
     mkdirSyncAll(this.blobDir, this.manifestDir);
@@ -130,6 +138,26 @@ class LocalService {
     };
   }
 
+  /** 拉取并发槽：fetchConcurrency=0 时不限制；>0 时排队等待空位 */
+  private acquireFetchSlot(): Promise<void> {
+    if (this.fetchConcurrency <= 0 || this.fetchSlots < this.fetchConcurrency) {
+      this.fetchSlots++;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.fetchWaiters.push(resolve);
+    });
+  }
+
+  private releaseFetchSlot(): void {
+    this.fetchSlots--;
+    const next = this.fetchWaiters.shift();
+    if (next) {
+      this.fetchSlots++;
+      next();
+    }
+  }
+
   /** 从候选来源（版本源或其它服务）拉取一个 blob，同哈希并发去重 */
   private fetchBlob(hash: string, sources: string[]): Promise<void> {
     const existing = this.inflight.get(hash);
@@ -138,9 +166,15 @@ class LocalService {
       let lastErr: unknown;
       for (const source of sources) {
         try {
-          const { data, status } = await httpGetBuffer(source, `/blobs/${hash}`);
-          if (status !== 200) throw new Error(`blob ${hash} status ${status}`);
-          await this.putBlob(hash, data);
+          await this.acquireFetchSlot();
+          try {
+            if (this.fetchDelayMs > 0) await sleep(this.fetchDelayMs); // 模拟该服务的慢链路
+            const { data, status } = await httpGetBuffer(source, `/blobs/${hash}`);
+            if (status !== 200) throw new Error(`blob ${hash} status ${status}`);
+            await this.putBlob(hash, data);
+          } finally {
+            this.releaseFetchSlot();
+          }
           log(this.id, `pulled blob ${hash.slice(0, 12)}… from ${shortUrl(source)}`);
           return;
         } catch (err) {
@@ -215,8 +249,41 @@ class LocalService {
     });
 
     /**
-     * 控制器驱动的主操作：给出版本清单 + 候选来源，服务自行补齐资源后激活。
-     * 幂等：资源已齐 / 已是该版本时直接返回成功。
+     * 备料（不切换）：给出版本清单 + 候选来源，服务自行补齐资源并保存清单，
+     * 但完全不修改 active 行——因此备料和等候放行期间，外部读取仍拿到该服务
+     * 原有版本的完整配置。幂等：资源已齐时零传输。
+     */
+    router.add('POST', '/prepare', async (req, res) => {
+      const body = (await readJsonBody(req)) as {
+        manifest: VersionManifest;
+        sources: string[];
+      };
+      const { manifest, sources } = body;
+      if (!manifest?.version || !Array.isArray(manifest.blobs) || !Array.isArray(sources)) {
+        return sendJson(res, 400, { error: 'manifest and sources[] required' });
+      }
+      const held = new Set(
+        this.store.all<{ hash: string }>('SELECT hash FROM blobs').map((r) => r.hash),
+      );
+      const missing = manifest.blobs
+        .map((b) => b.hash)
+        .filter((h, i, arr) => arr.indexOf(h) === i && !held.has(h));
+      if (missing.length > 0) {
+        await Promise.all(missing.map((h) => this.fetchBlob(h, sources)));
+      }
+      await this.putManifest(manifest); // 只存清单，active 行保持不动
+      const after = this.state();
+      sendJson(res, 200, {
+        ok: true,
+        fetchedHashes: missing,
+        activeVersion: after.activeVersion, // 仍是备料前的旧版本
+        state: after,
+      });
+    });
+
+    /**
+     * 兼容入口（播种等夹具仍在用）：备料后立即原子激活。
+     * 正式发布编排已拆成 /prepare + /activate 两步。
      */
     router.add('POST', '/pull-and-activate', async (req, res) => {
       const body = (await readJsonBody(req)) as {
@@ -321,12 +388,14 @@ async function main(): Promise<void> {
   const id = String(args.id ?? 'svc');
   const port = Number(args.port ?? 0);
   const dataDir = String(args['data-dir'] ?? `data/${id}`);
+  const fetchDelayMs = Number(args['fetch-delay-ms'] ?? 0);
+  const fetchConcurrency = Number(args['fetch-concurrency'] ?? 0);
   // 注意：不清理 dataDir —— 服务重启后必须仍然持有原资源与生效版本
-  const service = new LocalService(id, dataDir);
+  const service = new LocalService(id, dataDir, fetchDelayMs, fetchConcurrency);
   const server = service.server();
   await listen(server, port);
   const realPort = (server.address() as { port: number }).port;
-  log(id, `local service listening on 127.0.0.1:${realPort}, data=${dataDir}`);
+  log(id, `local service listening on 127.0.0.1:${realPort}, data=${dataDir}, fetchDelayMs=${fetchDelayMs}, fetchConcurrency=${fetchConcurrency === 0 ? 'unlimited' : fetchConcurrency}`);
   const shutdown = (): void => {
     log(id, 'shutting down');
     server.close(() => process.exit(0));

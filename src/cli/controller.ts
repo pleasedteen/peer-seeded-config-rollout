@@ -49,7 +49,8 @@ class Controller {
         batch_name TEXT NOT NULL,
         ord INTEGER NOT NULL,
         status TEXT NOT NULL,
-        admitted INTEGER NOT NULL DEFAULT 0
+        admitted INTEGER NOT NULL DEFAULT 0,
+        was_effective INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS release_services (
         release_id INTEGER NOT NULL REFERENCES releases(id),
@@ -68,6 +69,11 @@ class Controller {
         message TEXT NOT NULL
       );
     `);
+    // 旧库迁移：batches.was_effective 记录批次是否曾生效（用于区分正向推进与退回）
+    const batchCols = this.store.all<{ name: string }>('PRAGMA table_info(batches)');
+    if (!batchCols.some((c) => c.name === 'was_effective')) {
+      this.store.exec('ALTER TABLE batches ADD COLUMN was_effective INTEGER NOT NULL DEFAULT 0');
+    }
     this.engine = new ReleaseEngine(
       this.store,
       () => (this.sourceOnline ? this.sourceUrl : null),

@@ -1,0 +1,55 @@
+{
+  "version": "v4",
+  "blobs": [
+    {
+      "path": "config/app.yaml",
+      "hash": "37ea20eddfa642747ef9a547e29846848a1e1859f2057014668ce3279bc3bac8",
+      "size": 4096
+    },
+    {
+      "path": "config/db.yaml",
+      "hash": "a2ea524ac71d0ff647d69416c35970190d49856ec4623a8ecb0084320ca42794",
+      "size": 4096
+    },
+    {
+      "path": "modules/module-1.conf",
+      "hash": "87127c683cc55e50ff070c4d5bc4bef916618a64f7692aa9f43509d295011c08",
+      "size": 8192
+    },
+    {
+      "path": "modules/module-2.conf",
+      "hash": "40c1664f22a7446a0727be6f4694f25a555f77cb4c553e526fca46b9d4ac368a",
+      "size": 8192
+    },
+    {
+      "path": "modules/module-3.conf",
+      "hash": "03a339af964f21ec9e76651da6007f2e4e97ce7e496a5df95b046a4d8af6298a",
+      "size": 8192
+    },
+    {
+      "path": "modules/module-4.conf",
+      "hash": "1e1ba4a751502e39a90efe65b6a0e686b496dd02a1c82d4751677bd48bf08d58",
+      "size": 8192
+    },
+    {
+      "path": "modules/module-5.conf",
+      "hash": "130013fcdefc4b4fb17a7f817174a0bf94a64f35ebb016860d0b486fb57643cc",
+      "size": 8192
+    },
+    {
+      "path": "modules/module-6.conf",
+      "hash": "82cf677ff4499213c45048fc6e7a464d8ae939e9879e347f326b64b3a1e0479d",
+      "size": 8192
+    },
+    {
+      "path": "modules/module-7.conf",
+      "hash": "43a619a6b9f8442811db8ae418625e6996385924ce876134ae0a80fa13d8bc57",
+      "size": 8192
+    },
+    {
+      "path": "modules/module-8.conf",
+      "hash": "f01e228dfd9b5e7803c56fe1dc5dc788e04b274dea5e9a941d55d71045318973",
+      "size": 8192
+    }
+  ]
+}

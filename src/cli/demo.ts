@@ -166,11 +166,22 @@ async function main(): Promise<void> {
   );
   await waitHttp(SOURCE_URL);
   const serviceIds = ['svc-1', 'svc-2', 'svc-3', 'svc-4', 'svc-5'];
+  // 给现场服务加可控的每 blob 延迟并串行拉取，让“慢传/中途断源”可被稳定观测；
+  // 首批较快、后续批次较慢，整体仍远快于 80s 预算。
+  const fetchDelayById: Record<string, number> = {
+    'svc-1': 80, 'svc-2': 80, 'svc-3': 700, 'svc-4': 700, 'svc-5': 800,
+  };
   for (const id of serviceIds) {
     const port = servicePort(id);
     spawnNode(
       'src/service/service.ts',
-      [`--id=${id}`, `--port=${port}`, `--data-dir=data/${id}`],
+      [
+        `--id=${id}`,
+        `--port=${port}`,
+        `--data-dir=data/${id}`,
+        `--fetch-delay-ms=${fetchDelayById[id]!}`,
+        '--fetch-concurrency=1',
+      ],
       id,
     );
     await waitHttp(`http://127.0.0.1:${port}`);
@@ -255,14 +266,28 @@ async function main(): Promise<void> {
     reuseStates.every((r) => r.held),
     `shared hashes ${[...sharedHashes].map((h) => h.slice(0, 8)).join(', ')} present on every service pre-release`,
   );
-  // 先等 batch-2 的服务至少各自拿到一些新资源（由 batch-1 经 P2P 或源补传）
-  await waitFor('some v3 blobs spread beyond batch-1', async () => {
-    let holders = 0;
-    for (const id of ['svc-3', 'svc-4', 'svc-5']) {
-      const st = await getServiceState(servicePort(id));
-      if ([...targetHashes].some((h) => st.blobs.some((b) => b.hash === h))) holders++;
+  // 新模型下后续批次也会提前备料。借慢链路在分发中途断源：
+  // 在同一个轮询迭代内捕获“待发布批次已开始拿新 blob、但没有任何单台集齐整套、
+  // 且至少一台仍缺新 blob”的瞬间并立即断源，避免两次等待之间窗口溜走。
+  const newHashes = [...targetHashes].filter((h) => !sharedHashes.has(h));
+  const pendingServiceIds = ['svc-3', 'svc-4', 'svc-5'];
+  let statesAtOffline = new Map<string, ServiceState>();
+  await waitFor('reach a partial-staging moment among pending services', async () => {
+    const snap = new Map<string, ServiceState>();
+    for (const id of serviceIds) snap.set(id, await getServiceState(servicePort(id)));
+    const pending = pendingServiceIds.map((id) => snap.get(id)!);
+    const anyStarted = pending.some((st) => newHashes.some((h) => st.blobs.some((b) => b.hash === h)));
+    const noneFull = pending.every(
+      (st) => ![...targetHashes].every((h) => st.blobs.some((b) => b.hash === h)),
+    );
+    const someMissing = pending.some(
+      (st) => newHashes.some((h) => !st.blobs.some((b) => b.hash === h)),
+    );
+    if (anyStarted && noneFull && someMissing) {
+      statesAtOffline = snap; // 命中瞬间的快照，断源后断言直接用它
+      return true;
     }
-    return holders >= 1;
+    return false;
   }, 15_000);
   const sourceStatsBeforeOffline = (await httpJson('GET', SOURCE_URL, '/stats')) as {
     servedBlobs: number;
@@ -275,33 +300,39 @@ async function main(): Promise<void> {
     `source served ${sourceDelta} blob(s) during release; new unique blobs in v3 = ${newBlobCount}`,
   );
   await kill(source);
-  info('version source process killed (simulated disconnection)');
+  info('version source process killed early (simulated disconnection during staging)');
   await waitFor('controller notices source offline', async () => {
     const h = await httpJson('GET', CONTROLLER_URL, '/healthz');
     return (h as any).sourceOnline === false;
   });
-  const union = new Set<string>();
-  const fullSetOwners: string[] = [];
+  // 断源断言基于断源前那一拍捕获的快照 statesAtOffline（不是断源后重新查询，
+  // 否则慢传输可能已经把资源补齐，错过“部分持有”的现场）。
+  const unionAtOffline = new Set<string>();
+  const fullSetAtOffline: string[] = [];
   for (const id of serviceIds) {
-    const st = await getServiceState(servicePort(id));
-    for (const b of st.blobs) union.add(b.hash);
-    if ([...targetHashes].every((h) => st.blobs.some((b) => b.hash === h))) fullSetOwners.push(id);
+    const st = statesAtOffline.get(id)!;
+    for (const b of st.blobs) unionAtOffline.add(b.hash);
+    if ([...targetHashes].every((h) => st.blobs.some((b) => b.hash === h))) fullSetAtOffline.push(id);
   }
-  const unionComplete = [...targetHashes].every((h) => union.has(h));
+  const fullSetPendingAtOffline = fullSetAtOffline.filter((id) => pendingServiceIds.includes(id));
   check(
-    '可联络服务合起来持有齐目标资源',
-    unionComplete,
-    `union covers ${[...targetHashes].length}/${targetHashes.size} target blobs`,
+    '断源瞬间待发布批次没有任何单台持有整套 v3 资源（只能互传拼凑）',
+    fullSetPendingAtOffline.length === 0,
+    fullSetPendingAtOffline.length === 0
+      ? `pending services hold only partial sets; full-set owners (if any) are in batch-1: ${fullSetAtOffline.join(', ') || 'none'}`
+      : `unexpected full-set owners among pending: ${fullSetPendingAtOffline.join(',')}`,
   );
-  // 已切换的首批服务必然持有整套；题目关注的是其余服务单台都没有整套、必须互传拼凑
-  const notYetReleased = ['svc-3', 'svc-4', 'svc-5'];
-  const fullSetOwnersAmongPending = fullSetOwners.filter((id) => notYetReleased.includes(id));
+  const union = unionAtOffline;
+  // 待发布批次自身在断源瞬间仍持有不全（缺至少一个新 blob），
+  // 这些缺口在源离线后只能通过服务间互传补齐。
+  const pendingMissingAtOffline = pendingServiceIds.some((id) => {
+    const st = statesAtOffline.get(id)!;
+    return newHashes.some((h) => !st.blobs.some((b) => b.hash === h));
+  });
   check(
-    '待发布批次的服务没有任何单台持有整套 v3 资源（只能互传拼凑）',
-    fullSetOwnersAmongPending.length === 0,
-    fullSetOwnersAmongPending.length === 0
-      ? `pending services hold only partial sets; full-set owners are just the activated batch (${fullSetOwners.join(', ')})`
-      : `unexpected full-set owners among pending: ${fullSetOwnersAmongPending.join(',')}`,
+    '断源瞬间待发布批次自身持有不全，缺口需离线互传补齐',
+    pendingMissingAtOffline,
+    `union covers ${[...targetHashes].filter((h) => union.has(h)).length}/${targetHashes.size} target blobs; pending services still missing new blobs at offline moment`,
   );
 
   await httpJson('POST', CONTROLLER_URL, `/releases/${releaseId}/resume`);

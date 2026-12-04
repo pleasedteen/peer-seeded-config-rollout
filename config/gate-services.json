@@ -1,0 +1,32 @@
+[
+  {
+    "id": "svc-1",
+    "baseUrl": "http://127.0.0.1:8211",
+    "initialVersion": "v1",
+    "dataDir": "data/gate-demo/svc-1"
+  },
+  {
+    "id": "svc-2",
+    "baseUrl": "http://127.0.0.1:8212",
+    "initialVersion": "v2",
+    "dataDir": "data/gate-demo/svc-2"
+  },
+  {
+    "id": "svc-3",
+    "baseUrl": "http://127.0.0.1:8213",
+    "initialVersion": "v1",
+    "dataDir": "data/gate-demo/svc-3"
+  },
+  {
+    "id": "svc-4",
+    "baseUrl": "http://127.0.0.1:8214",
+    "initialVersion": "v2",
+    "dataDir": "data/gate-demo/svc-4"
+  },
+  {
+    "id": "svc-5",
+    "baseUrl": "http://127.0.0.1:8215",
+    "initialVersion": "v1",
+    "dataDir": "data/gate-demo/svc-5"
+  }
+]
