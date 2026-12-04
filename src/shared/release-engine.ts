@@ -1,12 +1,16 @@
 import { Store } from './store.ts';
 import { httpJson } from './http.ts';
+import { LedgerStore } from './ledger.ts';
 import { nowIso } from './util.ts';
 import type {
   BatchStatus,
+  BlobProvenance,
   ReleaseServiceStatus,
   ReleaseStatus,
+  ResourceProvenanceReport,
   ServiceRegistryEntry,
   ServiceState,
+  SourceCandidate,
   VersionManifest,
 } from './protocol.ts';
 
@@ -48,6 +52,7 @@ export class ReleaseEngine {
   private stopping = false;
   private timer: NodeJS.Timeout | null = null;
   private readonly store: Store;
+  private readonly ledger: LedgerStore | null;
   private readonly getSourceUrl: () => string | null;
   private readonly tickIntervalMs: number;
 
@@ -55,8 +60,10 @@ export class ReleaseEngine {
     store: Store,
     getSourceUrl: () => string | null,
     tickIntervalMs = 300,
+    ledger: LedgerStore | null = null,
   ) {
     this.store = store;
+    this.ledger = ledger;
     this.getSourceUrl = getSourceUrl;
     this.tickIntervalMs = tickIntervalMs;
   }
@@ -139,6 +146,9 @@ export class ReleaseEngine {
         nowIso(),
       );
       const releaseId = result.lastInsertRowid;
+      // 台账初始化所需：各服务在发布创建时刻真实持有的内容哈希集合
+      const heldByService = new Map<string, Set<string>>();
+      const batchIdByService = new Map<string, number>();
       for (let ord = 0; ord < batchOrder.length; ord++) {
         const b = batchOrder[ord]!;
         const batchResult = this.store.run(
@@ -149,8 +159,13 @@ export class ReleaseEngine {
           'WAITING',
         );
         for (const serviceId of b.serviceIds) {
+          batchIdByService.set(serviceId, batchResult.lastInsertRowid);
           // 直接读取服务当前真实生效版本作为回退基线
           const state = (await httpJson('GET', byId.get(serviceId)!.baseUrl, '/state')) as ServiceState;
+          heldByService.set(
+            serviceId,
+            new Set(state.blobs.map((blob) => blob.hash)),
+          );
           this.store.run(
             `INSERT INTO release_services (release_id, service_id, batch_id, baseline_version, status, active_version)
              VALUES (?, ?, ?, ?, 'PREPARING', ?)`,
@@ -162,6 +177,8 @@ export class ReleaseEngine {
           );
         }
       }
+      // 每台服务 × 每份目标资源预建唯一账行；发布前已持有 => 本地复用
+      this.ledger?.initRelease(releaseId, manifest, flatIds, heldByService, batchIdByService);
       this.event(
         releaseId,
         'CREATED',
@@ -408,16 +425,21 @@ export class ReleaseEngine {
       return;
     }
 
-    // 能联络到、且确实持有缺失资源的服务，才进入 P2P 候选列表
-    const peerSources: string[] = [];
+    // 能联络到、且确实持有缺失资源的服务，才进入 P2P 候选列表；
+    // 候选带服务身份，服务回传的胜出者可直接落“具体同伴”台账。
+    const peerSources: SourceCandidate[] = [];
     for (const other of services) {
       if (other.id === rs.service_id) continue;
       const otherState = states.get(other.id);
       if (!otherState) continue;
       const otherHas = new Set(otherState.blobs.map((b) => b.hash));
-      if (missing.some((h) => otherHas.has(h))) peerSources.push(other.baseUrl);
+      if (missing.some((h) => otherHas.has(h))) {
+        peerSources.push({ url: other.baseUrl, kind: 'peer', ref: other.id });
+      }
     }
-    const sources = sourceUrl ? [...peerSources, sourceUrl] : peerSources;
+    const sources: SourceCandidate[] = sourceUrl
+      ? [...peerSources, { url: sourceUrl, kind: 'source' as const, ref: 'version-source' }]
+      : peerSources;
     if (sources.length === 0) {
       this.event(
         releaseId,
@@ -430,7 +452,17 @@ export class ReleaseEngine {
       const result = (await httpJson('POST', self.baseUrl, '/pull-and-activate', {
         manifest,
         sources,
-      })) as { fetchedHashes: string[]; activeVersion: string | null; state: ServiceState };
+        releaseId,
+      })) as {
+        fetchedHashes: string[];
+        activeVersion: string | null;
+        state: ServiceState;
+        resources?: ResourceProvenanceReport[];
+      };
+      // 逐资源落台账：记录最终提供且通过 sha256 校验的来源（含失败候选链）
+      if (result.resources) {
+        this.ledger?.recordPullResult(releaseId, rs.service_id, manifest, result.resources);
+      }
       const fetched = result.fetchedHashes ?? [];
       if (fetched.length > 0) {
         this.event(
@@ -482,17 +514,39 @@ export class ReleaseEngine {
       release.id,
       batch.id,
     );
-    const peerSources = services
-      .filter((s) => states.has(s.id))
-      .map((s) => s.baseUrl);
-    const sources = sourceUrl ? [...peerSources, sourceUrl] : peerSources;
     const results = await Promise.allSettled(
       members.map(async (rs) => {
         const svc = services.find((s) => s.id === rs.service_id)!;
+        // 按该服务真实持有集合计算缺失，并只为“确实持有缺失资源”的同伴建候选
+        const selfState = states.get(rs.service_id);
+        const held = new Set((selfState?.blobs ?? []).map((b) => b.hash));
+        const missing = manifest.blobs
+          .map((b) => b.hash)
+          .filter((h, i, arr) => arr.indexOf(h) === i && !held.has(h));
+        const sources: SourceCandidate[] = [];
+        if (missing.length > 0) {
+          for (const other of services) {
+            if (other.id === rs.service_id) continue;
+            const otherState = states.get(other.id);
+            if (!otherState) continue;
+            const otherHas = new Set(otherState.blobs.map((b) => b.hash));
+            if (missing.some((h) => otherHas.has(h))) {
+              sources.push({ url: other.baseUrl, kind: 'peer', ref: other.id });
+            }
+          }
+          if (sourceUrl) sources.push({ url: sourceUrl, kind: 'source', ref: 'version-source' });
+        }
         const result = (await httpJson('POST', svc.baseUrl, '/pull-and-activate', {
           manifest,
           sources,
-        })) as { activeVersion: string | null };
+          releaseId: release.id,
+        })) as {
+          activeVersion: string | null;
+          resources?: ResourceProvenanceReport[];
+        };
+        if (result.resources) {
+          this.ledger?.recordPullResult(release.id, rs.service_id, manifest, result.resources);
+        }
         return { rs, activeVersion: result.activeVersion };
       }),
     );
@@ -511,6 +565,36 @@ export class ReleaseEngine {
         );
       }
     }
+  }
+
+  /**
+   * 断点补账扫描：找出台账中仍 PENDING 的账行，向对应服务读取其持久化的
+   * 资源获取凭据（blob_acquisitions），把“最终提供且通过校验”的来源补齐。
+   * 控制器重启后由修复循环立即调用；回包丢失但资源已落盘的场景由此收口。
+   */
+  async repairLedger(): Promise<{ groups: number; repaired: number }> {
+    if (!this.ledger) return { groups: 0, repaired: 0 };
+    const groups = this.ledger.pendingGroups();
+    let repaired = 0;
+    const services = this.registry();
+    for (const group of groups) {
+      const svc = services.find((s) => s.id === group.serviceId);
+      if (!svc) continue; // 服务未注册（或已移除），下轮再试
+      let provenance: Record<string, BlobProvenance> = {};
+      try {
+        const resp = (await httpJson(
+          'GET',
+          svc.baseUrl,
+          `/provenance?hashes=${encodeURIComponent(group.hashes.join(','))}`,
+        )) as { provenance?: Record<string, BlobProvenance> };
+        provenance = resp.provenance ?? {};
+      } catch {
+        // 现场服务不可达：保留 PENDING，后续扫描重试（台账本身在控制器本地不丢）
+        continue;
+      }
+      repaired += this.ledger.applyProvenanceGroup(group.releaseId, group.serviceId, provenance);
+    }
+    return { groups: groups.length, repaired };
   }
 
   /** 回退循环：逐台切回基线版本，不访问版本源，失败无限重试直到全部完成 */

@@ -8,8 +8,9 @@
   },
   "scripts": {
     "fixtures": "node --no-warnings src/cli/generate-fixtures.ts",
-    "test": "node --no-warnings src/cli/demo.ts",
+    "test": "node --no-warnings src/cli/verify-all.ts",
     "demo": "node --no-warnings src/cli/demo.ts",
+    "ledger-verify": "node --no-warnings src/cli/ledger-verify.ts",
     "typecheck": "tsc --noEmit",
     "source": "node --no-warnings src/source/source.ts",
     "service": "node --no-warnings src/service/service.ts",

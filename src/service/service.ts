@@ -5,7 +5,21 @@ import { join } from 'node:path';
 import { Store } from '../shared/store.ts';
 import { Router, sendJson, readJsonBody, listen, httpGetBuffer } from '../shared/http.ts';
 import { sha256Buffer, log, parseArgs, nowIso } from '../shared/util.ts';
-import type { ServiceState, VersionManifest } from '../shared/protocol.ts';
+import type {
+  BlobProvenance,
+  ResourceProvenanceReport,
+  ServiceState,
+  SourceAttempt,
+  SourceCandidate,
+  VersionManifest,
+} from '../shared/protocol.ts';
+
+/** 一次 blob 拉取的最终结论（含完整候选尝试链） */
+interface FetchOutcome {
+  hash: string;
+  winner: SourceCandidate & { kind: 'peer' | 'source' };
+  attempts: SourceAttempt[];
+}
 
 /**
  * 现场本地服务。
@@ -20,7 +34,11 @@ class LocalService {
   private readonly blobDir: string;
   private readonly manifestDir: string;
   private readonly id: string;
-  private inflight = new Map<string, Promise<void>>();
+  private inflight = new Map<string, Promise<FetchOutcome>>();
+  /** 测试/验收用故障注入：哈希前缀 -> 剩余失败次数（/blobs 出口返回 500） */
+  private readonly blobFaults = new Map<string, number>();
+  /** 测试/验收用：/pull-and-activate 完成落盘与切换后丢弃响应（模拟回包丢失） */
+  private readonly dropPullResponse: boolean = process.env.FAULT_DROP_PULL_RESPONSE === '1';
 
   constructor(
     id: string,
@@ -46,7 +64,50 @@ class LocalService {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         version TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS blob_acquisitions (
+        hash TEXT PRIMARY KEY,
+        source_kind TEXT NOT NULL,
+        source_ref TEXT NOT NULL,
+        source_url TEXT,
+        attempts_body TEXT NOT NULL,
+        verified INTEGER NOT NULL DEFAULT 1,
+        acquired_at TEXT NOT NULL
+      );
     `);
+    this.loadFaultHooks();
+  }
+
+  /**
+   * 故障注入仅用于一条命令的验收场景，默认全部关闭，不影响正常发布：
+   *  FAULT_BLOB_FAIL="<hash前缀>:<次数>[;...]"  匹配的 /blobs 请求先失败 N 次
+   *  FAULT_DROP_PULL_RESPONSE=1                  pull 提交后不回响应（字段直接读环境）
+   */
+  private loadFaultHooks(): void {
+    const spec = process.env.FAULT_BLOB_FAIL;
+    if (spec) {
+      for (const part of spec.split(';')) {
+        const [prefix, times] = part.split(':');
+        if (prefix) this.blobFaults.set(prefix, Math.max(1, Number(times ?? 1)));
+      }
+    }
+    if (this.blobFaults.size > 0 || this.dropPullResponse) {
+      log(
+        this.id,
+        `fault hooks armed: blobFail=[${[...this.blobFaults.entries()]
+          .map(([p, n]) => `${p.slice(0, 8)}..x${n}`)
+          .join(', ')}], dropPull=${this.dropPullResponse}`,
+      );
+    }
+  }
+
+  /** /blobs 出口故障检查：命中注入规则时消耗一次失败并返回 true */
+  private consumeBlobFault(hash: string): boolean {
+    for (const [prefix, remaining] of this.blobFaults) {
+      if (remaining <= 0 || !hash.startsWith(prefix)) continue;
+      this.blobFaults.set(prefix, remaining - 1);
+      return true;
+    }
+    return false;
   }
 
   private manifest(version: string): VersionManifest | undefined {
@@ -130,25 +191,117 @@ class LocalService {
     };
   }
 
-  /** 从候选来源（版本源或其它服务）拉取一个 blob，同哈希并发去重 */
-  private fetchBlob(hash: string, sources: string[]): Promise<void> {
+  /** 把控制器下发的候选来源（字符串或带身份的描述符）归一化 */
+  private normalizeSources(sources: Array<string | SourceCandidate>): SourceCandidate[] {
+    return sources.map((s) =>
+      typeof s === 'string' ? { url: s, kind: 'candidate' as const } : s,
+    );
+  }
+
+  private getAcquisition(hash: string): BlobProvenance | undefined {
+    const row = this.store.get<{
+      source_kind: BlobProvenance['sourceKind'];
+      source_ref: string;
+      source_url: string | null;
+      attempts_body: string;
+      verified: number;
+      acquired_at: string;
+    }>('SELECT * FROM blob_acquisitions WHERE hash = ?', hash);
+    if (!row) return undefined;
+    let attempts: SourceAttempt[] = [];
+    try {
+      attempts = JSON.parse(row.attempts_body) as SourceAttempt[];
+    } catch {
+      attempts = [];
+    }
+    return {
+      hash,
+      sourceKind: row.source_kind,
+      sourceRef: row.source_ref,
+      sourceUrl: row.source_url,
+      verified: row.verified === 1,
+      attempts,
+      acquiredAt: row.acquired_at,
+    };
+  }
+
+  /** 持久化“首个通过校验的提供者”及其完整候选尝试链（重启后补账的证据） */
+  private saveAcquisition(
+    hash: string,
+    winner: SourceCandidate & { kind: 'peer' | 'source' },
+    attempts: SourceAttempt[],
+  ): void {
+    this.store.run(
+      `INSERT INTO blob_acquisitions
+         (hash, source_kind, source_ref, source_url, attempts_body, verified, acquired_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?)
+       ON CONFLICT(hash) DO NOTHING`,
+      hash,
+      winner.kind,
+      winner.ref ?? winner.url,
+      winner.url,
+      JSON.stringify(attempts),
+      nowIso(),
+    );
+  }
+
+  /**
+   * 从候选来源拉取一个 blob，同哈希并发去重。
+   * 逐个候选尝试：网络失败 / 非 200 / 落盘后 sha256 校验失败都视为该候选失败，
+   * 继续回退下一个；只有最终落盘且哈希校验通过的提供者会被记录为胜出来源。
+   */
+  private fetchBlob(hash: string, sources: SourceCandidate[]): Promise<FetchOutcome> {
     const existing = this.inflight.get(hash);
     if (existing) return existing;
-    const task = (async () => {
+    const task = (async (): Promise<FetchOutcome> => {
+      const attempts: SourceAttempt[] = [];
       let lastErr: unknown;
-      for (const source of sources) {
+      for (const candidate of sources) {
+        const at = nowIso();
         try {
-          const { data, status } = await httpGetBuffer(source, `/blobs/${hash}`);
+          const { data, status } = await httpGetBuffer(candidate.url, `/blobs/${hash}`);
           if (status !== 200) throw new Error(`blob ${hash} status ${status}`);
+          // putBlob 内部重算 sha256，不符即抛错 —— 该候选内容未通过校验
           await this.putBlob(hash, data);
-          log(this.id, `pulled blob ${hash.slice(0, 12)}… from ${shortUrl(source)}`);
-          return;
+          attempts.push({
+            url: candidate.url,
+            kind: candidate.kind ?? 'candidate',
+            ref: candidate.ref,
+            ok: true,
+            status: 200,
+            at,
+          });
+          const winnerKind: 'peer' | 'source' =
+            candidate.kind === 'source' ? 'source' : 'peer';
+          const winner: SourceCandidate & { kind: 'peer' | 'source' } = {
+            url: candidate.url,
+            kind: winnerKind,
+            ref: candidate.ref ?? (winnerKind === 'source' ? 'version-source' : undefined),
+          };
+          this.saveAcquisition(hash, winner, attempts);
+          log(this.id, `pulled blob ${hash.slice(0, 12)}… from ${shortUrl(candidate.url)} (${winnerKind}${winner.ref ? `:${winner.ref}` : ''})`);
+          return { hash, winner, attempts };
         } catch (err) {
           lastErr = err;
+          attempts.push({
+            url: candidate.url,
+            kind: candidate.kind ?? 'candidate',
+            ref: candidate.ref,
+            ok: false,
+            status: (err as Error & { status?: number }).status,
+            error: err instanceof Error ? err.message : String(err),
+            at,
+          });
+          log(
+            this.id,
+            `candidate ${shortUrl(candidate.url)} failed for ${hash.slice(0, 12)}…: ${
+              err instanceof Error ? err.message : String(err)
+            }; trying next source`,
+          );
         }
       }
       throw new Error(
-        `no reachable source for blob ${hash}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+        `no verified source for blob ${hash}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
       );
     })().finally(() => this.inflight.delete(hash));
     this.inflight.set(hash, task);
@@ -201,12 +354,17 @@ class LocalService {
 
     /** P2P 出口：其它服务按哈希拉取本服务持有的资源 */
     router.add('GET', '/blobs/:hash', async (_req, res, _url, params) => {
+      const hash = params.hash!;
+      if (this.consumeBlobFault(hash)) {
+        log(this.id, `injected blob failure for ${hash.slice(0, 12)}…`);
+        return sendJson(res, 500, { error: `injected candidate failure for blob ${hash}` });
+      }
       const row = this.store.get<{ hash: string }>(
         'SELECT hash FROM blobs WHERE hash = ?',
-        params.hash,
+        hash,
       );
-      if (!row) return sendJson(res, 404, { error: `blob ${params.hash} not held` });
-      const data = await readFile(this.blobPath(params.hash!));
+      if (!row) return sendJson(res, 404, { error: `blob ${hash} not held` });
+      const data = await readFile(this.blobPath(hash));
       res.writeHead(200, {
         'content-type': 'application/octet-stream',
         'content-length': data.length,
@@ -214,27 +372,51 @@ class LocalService {
       res.end(data);
     });
 
+    /** 台账补账用：返回本服务为指定哈希持久化的获取来源凭据 */
+    router.add('GET', '/provenance', async (_req, res, url) => {
+      const hashes = (url.searchParams.get('hashes') ?? '')
+        .split(',')
+        .map((h) => h.trim())
+        .filter(Boolean);
+      const provenance: Record<string, BlobProvenance> = {};
+      for (const hash of hashes) {
+        const record = this.getAcquisition(hash);
+        if (record) provenance[hash] = record;
+      }
+      sendJson(res, 200, { ok: true, serviceId: this.id, provenance });
+    });
+
     /**
      * 控制器驱动的主操作：给出版本清单 + 候选来源，服务自行补齐资源后激活。
      * 幂等：资源已齐 / 已是该版本时直接返回成功。
+     * 响应逐资源给出最终来源结论（本地复用 / 具体同伴 / 版本源 + 候选尝试链），
+     * 控制器据此落发布台账；即使响应丢失，服务端 blob_acquisitions 仍可用于补账。
      */
     router.add('POST', '/pull-and-activate', async (req, res) => {
       const body = (await readJsonBody(req)) as {
         manifest: VersionManifest;
-        sources: string[];
+        sources: Array<string | SourceCandidate>;
+        releaseId?: number;
       };
       const { manifest, sources } = body;
       if (!manifest?.version || !Array.isArray(manifest.blobs) || !Array.isArray(sources)) {
         return sendJson(res, 400, { error: 'manifest and sources[] required' });
       }
-      const held = new Set(
+      const candidates = this.normalizeSources(sources);
+      const heldBefore = new Set(
         this.store.all<{ hash: string }>('SELECT hash FROM blobs').map((r) => r.hash),
       );
       const missing = manifest.blobs
         .map((b) => b.hash)
-        .filter((h, i, arr) => arr.indexOf(h) === i && !held.has(h));
+        .filter((h, i, arr) => arr.indexOf(h) === i && !heldBefore.has(h));
+      const outcomes = new Map<string, FetchOutcome>();
       if (missing.length > 0) {
-        await Promise.all(missing.map((h) => this.fetchBlob(h, sources)));
+        const settled = await Promise.allSettled(missing.map((h) => this.fetchBlob(h, candidates)));
+        settled.forEach((r, i) => {
+          if (r.status === 'fulfilled') outcomes.set(missing[i]!, r.value);
+        });
+        const firstFailure = settled.find((r) => r.status === 'rejected');
+        if (firstFailure && firstFailure.status === 'rejected') throw firstFailure.reason;
       }
       await this.putManifest(manifest);
       const before = this.activeVersion();
@@ -249,12 +431,67 @@ class LocalService {
           ? `activate ${manifest.version} (already active, idempotent)`
           : `switched ${before ?? '∅'} -> ${manifest.version}`,
       );
-      sendJson(res, 200, {
+
+      const resources: ResourceProvenanceReport[] = manifest.blobs.map((blob) => {
+        const outcome = outcomes.get(blob.hash);
+        if (outcome) {
+          return {
+            path: blob.path,
+            hash: blob.hash,
+            alreadyHeld: false,
+            sourceKind: outcome.winner.kind,
+            sourceRef: outcome.winner.ref ?? outcome.winner.url,
+            sourceUrl: outcome.winner.url,
+            verified: true,
+            attempts: outcome.attempts,
+          };
+        }
+        const acquired = this.getAcquisition(blob.hash);
+        if (acquired) {
+          const kind: ResourceProvenanceReport['sourceKind'] =
+            acquired.sourceKind === 'peer' || acquired.sourceKind === 'source'
+              ? acquired.sourceKind
+              : 'local';
+          return {
+            path: blob.path,
+            hash: blob.hash,
+            alreadyHeld: heldBefore.has(blob.hash),
+            sourceKind: kind,
+            sourceRef: acquired.sourceRef,
+            sourceUrl: acquired.sourceUrl,
+            verified: acquired.verified,
+            attempts: acquired.attempts,
+          };
+        }
+        // 已在本地 blob 表但没有获取凭据（夹具直接落盘等）：按本地复用上报
+        return {
+          path: blob.path,
+          hash: blob.hash,
+          alreadyHeld: true,
+          sourceKind: 'local',
+          sourceRef: this.id,
+          sourceUrl: null,
+          verified: true,
+          attempts: [],
+        };
+      });
+
+      const payload = {
         ok: true,
+        releaseId: body.releaseId ?? null,
         fetchedHashes: missing,
         activeVersion: after.activeVersion,
         state: after,
-      });
+        resources,
+      };
+      if (this.dropPullResponse) {
+        // 验收故障：工作（下载、校验、落盘、清单、切换、凭据）已全部提交，
+        // 但不发送响应、直接断开连接，模拟“回包丢失”。
+        log(this.id, 'FAULT: dropping /pull-and-activate response after commit');
+        req.socket.destroy();
+        return;
+      }
+      sendJson(res, 200, payload);
     });
 
     /** 回退：激活本服务此前存过的旧版本清单（blob 不做 GC，离线也可回退） */

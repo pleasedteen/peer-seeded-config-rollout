@@ -29,7 +29,7 @@ async function main(): Promise<void> {
     )) as VersionManifest;
     await httpJson('POST', svc.baseUrl, '/pull-and-activate', {
       manifest,
-      sources: [source],
+      sources: [{ url: source, kind: 'source', ref: 'version-source' }],
     });
     const state = await httpJson('GET', svc.baseUrl, '/state');
     log(

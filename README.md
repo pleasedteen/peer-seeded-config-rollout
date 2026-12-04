@@ -4,6 +4,12 @@
 资源按内容（SHA-256）寻址；支持服务间互传补齐、批次门控、暂停/恢复、控制进程
 重启接续，以及版本源离线时的发布与回退。
 
+在此之上提供**发布资源来源台账**：运维可按发布编号查询每台服务的每份目标资源，
+逐条区分 `local`（本地内容复用）、`peer`（具体同伴，精确到服务 id）、`source`
+（版本源），并保留候选来源失败链与“最终提供且通过 SHA-256 校验”的胜出者；
+回包丢失 / 控制器重启后自动补账，每发布×每服务×每资源唯一一条，同版本再次发布
+独立记账；台账可归档并回收热明细，现场服务与版本源全离线时控制器仍能查到完整旧账。
+
 运行时**零第三方依赖**：仅使用 Node.js 内置能力（`node:http`、`node:sqlite`、
 原生 TypeScript 类型擦除）。`node_modules` 里只有类型检查用的 TypeScript。
 
@@ -25,6 +31,11 @@
 | 控制进程重启后接着原进度跑 | 全部编排状态在 SQLite；引擎循环无状态，重启后从库中重建并继续 |
 | 重启前暂停的仍保持暂停 | `paused` 落库，重启不重置 |
 | 下次发布前可回退；部分生效、源离线也能回退 | 每台服务记录发布前实际版本为基线；回退只在本机切回旧清单，blob 不 GC，全程不访问版本源 |
+| 按发布编号查每台服务每份目标资源的来源，区分本地复用/具体同伴/版本源 | 控制器 `ledger_entries` 表以 `(release_id, service_id, path)` 唯一建账；`GET /releases/:id/ledger` 与 `ops ledger --id` 输出 `local/peer/source`、具体同伴 id、哈希与候选尝试链 |
+| 候选来源失败时，记录最终提供且通过校验的来源 | 服务逐候选拉取，网络错误/非 200/SHA-256 不符都记为该候选失败并继续回退；只有落盘哈希校验通过的胜出者写入 `blob_acquisitions` 并随响应回报，控制器落账 |
+| 资源已落盘、回包丢失、控制器重启后补齐记录 | 服务端持久化每哈希获取凭据；控制器启动即扫 + 周期 `LEDGER_REPAIR_MS` 修复扫描，经 `GET /services` 侧 `/provenance` 补 PENDING 账行；同一唯一键 upsert，不产生重复 |
+| 每发布每服务每资源只记一条；同版本再发布独立记账 | `UNIQUE(release_id, service_id, path)` + `ON CONFLICT` upsert；再次发布是新 `release_id`，账行天然分离 |
+| 归档后回收明细，现场服务与版本源全离线仍可查完整旧账 | `POST /releases/:id/archive` 导出完整台账到 `ledger_archives` 表与 `data/controller/archives/` 文件并删除热表行；台账查询只读控制器本地库/归档，不发起任何出站请求 |
 
 ## 目录结构
 
@@ -36,16 +47,21 @@ config/
   services.json                   现场服务注册表（5 台，起始 v1/v2 混合）
   release-plan.json               示例目标版本与三批顺序
 src/
-  shared/                         协议类型、HTTP 工具、SQLite 封装、发布引擎
+  shared/                         协议类型、HTTP 工具、SQLite 封装、发布引擎、来源台账
+    ledger.ts                     控制器侧台账存储：唯一账行、落账/补账/归档
   source/source.ts                版本源进程（带宽受限的目录 HTTP 服务）
-  service/service.ts              本地服务进程（持有 blob、P2P、原子切换、一致读取）
+  service/service.ts              本地服务进程（持有 blob、P2P、原子切换、一致读取、获取凭据）
   cli/
-    controller.ts                 发布控制进程（API + 引擎装配 + 源探活）
+    controller.ts                 发布控制进程（API + 引擎装配 + 源探活 + 台账修复/归档）
     generate-fixtures.ts          生成 config/ 下的夹具
     seed.ts                       按 services.json 初始化各服务起始版本
-    ops.ts                        运维操作 CLI
-    demo.ts                       端到端演示/验收测试（一条命令）
-data/                             运行期 SQLite 与 blob（gitignore，自动生成）
+    ops.ts                        运维操作 CLI（含 ledger / archive / archives）
+    demo.ts                       端到端演示/验收测试（26 项检查，一条命令）
+    ledger-verify.ts              台账三场景专项验收（23 项检查，故障注入，约 3 秒）
+    verify-all.ts                 `npm test` 总入口：依次跑 demo + ledger-verify（80 秒预算）
+data/                             运行期 SQLite、blob 与归档（gitignore，自动生成）
+  controller/archives/            归档台账 JSON（release-<id>-ledger.json）
+  ledger-verify/                  台账专项验收的独立拓扑数据（端口 8301-8380）
 ```
 
 ## 环境要求
@@ -53,26 +69,46 @@ data/                             运行期 SQLite 与 blob（gitignore，自动
 - Node.js ≥ 22.5（用到内置 `node:sqlite` 与 `.ts` 直接执行；开发机验证版本 v22.23）
 - 依赖安装（仅类型检查需要，可离线跳过）：`npm install`
 
-## 一条命令跑测试/演示
+## 一条命令跑测试/演示（80 秒内）
 
 ```bash
 npm install        # 可选，仅类型检查依赖；运行演示本身不需要
-npm test           # 等价于 node --no-warnings src/cli/demo.ts
+npm test           # 等价于 node --no-warnings src/cli/verify-all.ts
 ```
 
-该命令在本机约 **10 秒**完成（预算 80 秒，依赖安装时间另计），自动：
+该命令在本机约 **14 秒**完成（硬预算 80 秒），顺序执行两套验收，全部通过退出码为 0：
 
-1. 生成夹具并拉起 1 个版本源 + 5 台服务 + 1 个控制器（7 个进程）
-2. 播种为 v1/v2 混合起始状态
-3. 创建指向 v3 的三批发布，先放行首批再暂停，验证暂停语义
-4. 杀死版本源，验证“合起来有齐、单台没有整套”，离线靠服务互传完成发布
-5. 校验完整配置读取的一致性与可重复性
-6. 离线回退到各自发布前版本
-7. 验证源离线时拒绝创建发布、控制器重启后保持暂停并接续完成、再次回退
-8. 输出 19 项 `✅/❌` 检查与汇总，全部通过退出码为 0
+1. `src/cli/demo.ts`（**26 项 ✅/❌ 检查**，约 10 秒）：生成夹具并拉起 1 个版本源 +
+   5 台服务 + 1 个控制器（7 个进程），播种 v1/v2 混合起始状态，创建指向 v3 的三批
+   发布并验证暂停语义、断源后离线 P2P 补齐、一致性读取、控制器重启接续、离线回退，
+   最后校验真实发布产生的来源台账（三类来源计数）、归档与全离线查询、运维 CLI。
+2. `src/cli/ledger-verify.ts`（**23 项 ✅/❌ 检查**，约 3 秒，独立端口/数据目录）：
+   用确定性故障注入专项验证题目要求的三件事——
+   - **来源回退**：`svc-bad` 对目标哈希注入 500、故障候选替身 `svc-broken` 全失败、
+     `svc-good` 对 feature-b 注入 500；断言 feature-a 最终由具体同伴 `svc-good`
+     提供、feature-b 经三个同伴失败后由版本源提供，台账完整保留失败链与 SHA-256
+     校验通过的胜出者；同场覆盖 `local/peer/source` 三类与 16 条唯一账行。
+   - **断点补账**：新服务 `svc-gap` 在 `/pull-and-activate` 提交（落盘+切换+凭据）
+     后被注入“丢弃响应”，脚本先确认控制器库中 4 条账仍 `PENDING`，再杀掉并重启
+     控制器（同一 `--data-dir`）；启动修复扫描经服务 `/provenance` 补齐全部 20 条
+     （5 服务 × 4 资源），数据库层断言每发布×每服务×每路径仅一条，且同版本 v3
+     再次发布是独立的 release #2。
+   - **离线查询**：归档 release #1（归档表 + `data/controller/archives/` 文件，
+     热明细回收为 0 行），随后关闭故障替身并杀掉版本源与全部 4 台服务；控制器
+     仍通过 `GET /releases/:id/ledger` 与 `ops ledger` 返回完整旧账，CLI 归档
+     release #2 后同样可查。
 
-子进程日志默认静默（仅异常退出时打印尾部日志）；需要观察逐 blob 传输等
-细节时加 `VERBOSE=1 npm test`。
+也可以单独运行某一套：`npm run demo` 或 `npm run ledger-verify`（后者支持
+`--keep` 保留进程与数据目录便于手工排查）。子进程日志默认静默（仅异常退出时打印
+尾部日志）；需要观察逐 blob 传输/故障细节时加 `VERBOSE=1 npm run demo`。
+
+台账专项验收使用的故障钩子仅在显式环境变量下生效，正常手工启动不受影响：
+
+```bash
+FAULT_BLOB_FAIL="<sha256前缀>:<失败次数>[;...]"  # 服务 /blobs 出口对匹配哈希返回 500
+FAULT_DROP_PULL_RESPONSE=1                      # /pull-and-activate 提交后断开不回包
+LEDGER_REPAIR_MS=500                            # 控制器台账修复扫描周期（默认 500ms）
+```
 
 ## 手工启动与操作
 
@@ -116,7 +152,20 @@ node --no-warnings src/cli/ops.ts config --service=svc-1
 node --no-warnings src/cli/ops.ts pause   --id=1
 node --no-warnings src/cli/ops.ts resume  --id=1
 node --no-warnings src/cli/ops.ts rollback --id=1
+
+# 来源台账：按发布编号查每台服务的每份目标资源（默认人类可读，--json 输出原始文档）
+node --no-warnings src/cli/ops.ts ledger  --id=1
+node --no-warnings src/cli/ops.ts ledger  --id=1 --json
+
+# 归档台账（导出归档表+文件并回收热明细）/ 列出归档
+node --no-warnings src/cli/ops.ts archive  --id=1
+node --no-warnings src/cli/ops.ts archives
 ```
+
+`ops ledger` 每行标注来源类别（`本地复用` / `具体同伴:<服务id>` / `版本源`）、
+哈希与最终提供者；存在失败候选时额外打印 `↳ 候选失败 ...` 链与
+`↳ 最终提供并通过校验 ... (sha256 ✓)`。该命令只访问控制器，因此现场服务与
+版本源全部离线时仍可查询（包括已归档的发布）。
 
 控制器重启（同一 `--data-dir` 即自动接续；用 `RELEASE_TICK_MS` 可调编排周期，默认 300ms）：
 
@@ -136,8 +185,12 @@ node --no-warnings src/cli/controller.ts --port=8080 \
 | `POST /releases` | 创建发布 `{targetVersion, batchOrder:[{batch, serviceIds}]}` |
 | `GET  /releases` / `GET /releases/:id` | 发布列表 / 详细进度（含事件流与实时缺失哈希） |
 | `POST /releases/:id/pause` `/resume` `/rollback` | 暂停、恢复、回退 |
-| 服务端 `POST /pull-and-activate` | 给清单+候选来源，服务自行补 blob 并原子激活（幂等） |
-| 服务端 `GET  /blobs/:hash` | P2P 资源出口 |
+| `GET  /releases/:id/ledger`（或 `GET /ledger?releaseId=`） | 按发布编号查来源台账：每服务每资源一条，含 `sourceKind/sourceRef/verified/attempts` 与 `archived` 标志；纯控制器本地读取 |
+| `POST /releases/:id/archive` | 归档完整台账到 `ledger_archives` 表 + `data/controller/archives/release-<id>-ledger.json`，并回收热表 `ledger_entries` 明细 |
+| `GET  /ledger/archives` / `GET /ledger/archives/:id` | 归档列表 / 指定发布的归档台账 |
+| 服务端 `POST /pull-and-activate` | 给清单+候选来源（支持 `string` 或 `{url,kind,ref}` 描述符与 `releaseId`），服务自行补 blob、逐候选回退、哈希校验、原子激活（幂等）；响应 `resources[]` 逐资源给出来源结论与尝试链 |
+| 服务端 `GET  /provenance?hashes=h1,h2` | 返回服务持久化的各哈希首次成功获取凭据（胜出者+候选链），供控制器断点补账 |
+| 服务端 `GET  /blobs/:hash` | P2P 资源出口（支持 `FAULT_BLOB_FAIL` 故障注入） |
 | 版本源 `GET /manifests/:version`、`GET /blobs/:hash`、`GET /stats` | 清单、资源、带宽统计 |
 
 ## 关键设计说明
@@ -155,6 +208,22 @@ node --no-warnings src/cli/controller.ts --port=8080 \
 - **离线回退**：发布创建时逐台记录基线版本；服务不做 blob GC，旧版本清单与资源
   一直在本机。回退路径不需要版本源，部分生效时未切换的服务切回基线、已切换的
   同样切回，最终每台都恢复发布前自己实际在用的版本。
+- **来源台账（三类来源与唯一账行）**：台账在控制器 SQLite `ledger_entries`，
+  唯一键 `(release_id, service_id, path)`。发布创建时按各服务 `/state` 的真实持有
+  集合预建账行——发布前已持有的目标哈希直接记 `local`（内容复用，与它最初由谁
+  分发无关）；发布期间新获取的哈希以服务回报的胜出凭据为准，记 `peer`（`source_ref`
+  为具体同伴 id）或 `source`（`source_ref=version-source`）。候选来源以带身份的
+  描述符下发，服务对每个候选的网络/状态/哈希校验结果逐条留痕，只有通过 SHA-256
+  校验的胜出者才会把账置为 `RECORDED`。
+- **断点补账**：服务在 `blob_acquisitions` 表持久化每个哈希“首个通过校验的提供者”
+  与完整候选链；控制器在拉取响应正常时即时落账，另有启动即扫 + 周期修复扫描
+  （`LEDGER_REPAIR_MS`，默认 500ms）对 `PENDING` 账行向服务 `GET /provenance`
+  补账。因此“资源已落盘但回包丢失”或“控制器在落账前被杀并重启”都能收敛，
+  且所有写入都是同一唯一键上的 upsert，重跑/重试不会产生第二条。
+- **归档与离线旧账**：归档把整份台账文档写入 `ledger_archives` 并落一份 JSON 文件，
+  随后删除热表明细（回收）；`GET /releases/:id/ledger` 与 `ops ledger` 优先读热表、
+  热表为空则读归档，全程只访问控制器自己的 SQLite/文件，不依赖任何现场服务或版本源。
+  归档是按发布编号独立的，同版本多次发布各自有完整旧账。
 
 ## 类型检查
 

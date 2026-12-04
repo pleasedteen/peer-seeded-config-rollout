@@ -11,13 +11,14 @@
  *   6. 单独重启发布控制进程，接着原进度跑；重启前暂停的仍保持暂停
  *   7. 发布后回退：部分生效 + 源离线也能恢复到每台发布前的实际版本
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { rm, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { httpJson } from '../shared/http.ts';
 import { sleep } from '../shared/util.ts';
 import type {
+  LedgerDocument,
   ReleaseProgress,
   ServiceState,
   VersionManifest,
@@ -166,13 +167,15 @@ async function main(): Promise<void> {
   );
   await waitHttp(SOURCE_URL);
   const serviceIds = ['svc-1', 'svc-2', 'svc-3', 'svc-4', 'svc-5'];
+  const serviceProcs: ChildProcess[] = [];
   for (const id of serviceIds) {
     const port = servicePort(id);
-    spawnNode(
+    const proc = spawnNode(
       'src/service/service.ts',
       [`--id=${id}`, `--port=${port}`, `--data-dir=data/${id}`],
       id,
     );
+    serviceProcs.push(proc);
     await waitHttp(`http://127.0.0.1:${port}`);
   }
   let controllerProc: ChildProcess | undefined = spawnNode(
@@ -446,6 +449,82 @@ async function main(): Promise<void> {
     '版本源带宽统计可观测（重启后计数清零，符合独立进程语义）',
     finalSourceStats === null || typeof (finalSourceStats as any).servedBlobs === 'number',
     finalSourceStats === null ? 'source offline, stats unavailable' : `served ${(finalSourceStats as any).servedBlobs} blobs in second life`,
+  );
+
+  section('8. 资源来源台账：按发布编号查账、三类来源区分、归档回收与全离线查询');
+  const ledger1 = (await httpJson('GET', CONTROLLER_URL, `/releases/${releaseId}/ledger`)) as LedgerDocument;
+  const l1Keys = new Set(ledger1.entries.map((e) => `${e.serviceId}|${e.path}`));
+  const l1Tally: Record<string, number> = { local: 0, peer: 0, source: 0 };
+  for (const e of ledger1.entries) l1Tally[e.sourceKind ?? ''] = (l1Tally[e.sourceKind ?? ''] ?? 0) + 1;
+  check(
+    '发布 #1 台账：5 服务 × 4 资源 = 20 条且每键唯一、全部已校验记账',
+    ledger1.entryCount === 20 && l1Keys.size === 20 &&
+      ledger1.entries.every((e) => e.status === 'RECORDED' && e.verified),
+    `entries=${ledger1.entryCount}, keys=${l1Keys.size}, tally=${JSON.stringify(l1Tally)}`,
+  );
+  check(
+    '台账区分三类来源且与实际路径一致：共享资源本地复用(10)、首批新资源走版本源(4)、离线批次由 svc-1 点对点补齐(6)',
+    l1Tally.local === 10 && l1Tally.source === 4 && l1Tally.peer === 6 &&
+      ledger1.entries
+        .filter((e) => e.serviceId === 'svc-3' && e.path.startsWith('features/'))
+        .every((e) => e.sourceKind === 'peer' && e.sourceRef === 'svc-1'),
+    `tally=${JSON.stringify(l1Tally)}; svc-3 feature winners=${ledger1.entries
+      .filter((e) => e.serviceId === 'svc-3' && e.path.startsWith('features/'))
+      .map((e) => `${e.path.split('/')[1]}=${e.sourceRef}`)
+      .join(', ')}`,
+  );
+  const ledger2 = (await httpJson('GET', CONTROLLER_URL, `/releases/${rid2}/ledger`)) as LedgerDocument;
+  check(
+    '同版本 v3 再次发布独立记账：发布 #2 另有 20 条，且因 blob 不 GC 全部为本地内容复用',
+    ledger2.releaseId === rid2 && ledger2.entryCount === 20 &&
+      ledger2.entries.every((e) => e.releaseId === rid2 && e.sourceKind === 'local'),
+    `release #${rid2} ledger=${ledger2.entryCount} rows, all local reuse`,
+  );
+
+  const archived1 = (await httpJson('POST', CONTROLLER_URL, `/releases/${releaseId}/archive`)) as LedgerDocument;
+  const archiveFile = join(ROOT, 'data', 'controller', 'archives', `release-${releaseId}-ledger.json`);
+  check(
+    '归档发布 #1：完整台账入归档表/文件并回收热表明细',
+    archived1.archived === true && archived1.entryCount === 20 && existsSync(archiveFile),
+    `archived ${archived1.entryCount} entries; file=${existsSync(archiveFile)}`,
+  );
+  const archivedAgain = (await httpJson('GET', CONTROLLER_URL, `/releases/${releaseId}/ledger`)) as LedgerDocument;
+  check(
+    '归档后按发布编号查询仍返回完整 20 条旧账（archived=true，来源结论不丢）',
+    archivedAgain.archived === true && archivedAgain.entryCount === 20 &&
+      archivedAgain.entries.some((e) => e.sourceKind === 'peer' && e.sourceRef === 'svc-1'),
+    `served ${archivedAgain.entryCount} archived entries`,
+  );
+
+  // 版本源此前已被杀掉；现在把五台现场服务也全部停掉，制造“全离线”
+  await Promise.all(serviceProcs.map((p) => kill(p)));
+  info('all 5 field services stopped; version source already offline — querying controller-local ledger only');
+  const offlineArchive = (await httpJson('GET', CONTROLLER_URL, `/releases/${releaseId}/ledger`)) as LedgerDocument;
+  const offlineHot = (await httpJson('GET', CONTROLLER_URL, `/releases/${rid2}/ledger`)) as LedgerDocument;
+  check(
+    '现场服务与版本源全离线时，控制器仍能查到归档旧账 #1 与热库旧账 #2 完整内容',
+    offlineArchive.archived === true && offlineArchive.entryCount === 20 &&
+      offlineHot.archived === false && offlineHot.entryCount === 20,
+    `#1(archive)=${offlineArchive.entryCount}, #2(hot)=${offlineHot.entryCount}`,
+  );
+  const cli = spawnSync(
+    process.execPath,
+    [join(ROOT, 'src', 'cli', 'ops.ts'), 'ledger', `--id=${releaseId}`],
+    {
+      cwd: ROOT,
+      env: { ...process.env, NODE_NO_WARNINGS: '1', CONTROLLER: CONTROLLER_URL },
+      encoding: 'utf8',
+      timeout: 15_000,
+    },
+  );
+  check(
+    '运维 CLI `ops ledger --id` 在全离线下输出每台服务每份资源的三类来源',
+    cli.status === 0 &&
+      cli.stdout.includes(`release #${releaseId}`) &&
+      cli.stdout.includes('本地复用') &&
+      cli.stdout.includes('具体同伴') &&
+      cli.stdout.includes('版本源'),
+    cli.status === 0 ? 'ops ledger exit 0 with all three source labels' : `exit=${cli.status} stderr=${cli.stderr?.slice(-200)}`,
   );
 
   section('结果汇总');

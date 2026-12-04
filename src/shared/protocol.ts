@@ -81,3 +81,92 @@ export interface ServiceRegistryEntry {
   id: string;
   baseUrl: string;
 }
+
+/**
+ * 发布台账中一份目标资源的最终来源类别：
+ *  - local：发布时该内容已在服务本地，按 sha256 内容复用，零传输
+ *  - peer：由某个具体的现场同伴服务点对点提供（sourceRef 为同伴服务 id）
+ *  - source：由项目自带版本源提供（sourceRef 为 'version-source'）
+ */
+export type LedgerSourceKind = 'local' | 'peer' | 'source';
+
+/** 控制器下发给服务的候选来源（带身份，便于台账记录“具体同伴 / 版本源”） */
+export interface SourceCandidate {
+  url: string;
+  kind?: 'peer' | 'source' | 'candidate';
+  /** kind=peer 时为同伴服务 id；kind=source 时为 'version-source' */
+  ref?: string;
+}
+
+/** 一次候选来源尝试的留痕（失败候选也保留，用于还原来源回退链） */
+export interface SourceAttempt {
+  url: string;
+  kind: string;
+  ref?: string;
+  ok: boolean;
+  status?: number;
+  error?: string;
+  at: string;
+}
+
+/** 服务端为某个哈希持久化的首次成功获取凭据（断点补账的证据源） */
+export interface BlobProvenance {
+  hash: string;
+  sourceKind: LedgerSourceKind | 'push' | 'unknown';
+  sourceRef: string;
+  sourceUrl: string | null;
+  /** 落盘前是否通过 sha256 校验 */
+  verified: boolean;
+  attempts: SourceAttempt[];
+  acquiredAt: string;
+}
+
+/** /pull-and-activate 响应中，每份目标资源的来源结论 */
+export interface ResourceProvenanceReport {
+  path: string;
+  hash: string;
+  /** 发起本次调用时该哈希是否已在服务本地持有 */
+  alreadyHeld: boolean;
+  sourceKind: LedgerSourceKind;
+  /** 本地复用时为服务自身 id；peer 时为具体同伴 id；source 时为 version-source */
+  sourceRef: string;
+  sourceUrl: string | null;
+  verified: boolean;
+  attempts: SourceAttempt[];
+}
+
+/** 台账单行：每次发布 × 每台服务 × 每份目标资源唯一一条 */
+export interface LedgerEntry {
+  releaseId: number;
+  serviceId: string;
+  batchId: number | null;
+  /** 资源在版本清单中的逻辑路径 */
+  path: string;
+  hash: string;
+  size: number;
+  /** 最终提供且通过校验的来源类别；PENDING 时为 null */
+  sourceKind: LedgerSourceKind | null;
+  sourceRef: string | null;
+  sourceUrl: string | null;
+  verified: boolean;
+  /** 候选来源尝试链（含失败候选） */
+  attempts: SourceAttempt[];
+  /** PENDING=尚未记成最终来源；RECORDED=已有通过校验的最终来源 */
+  status: 'PENDING' | 'RECORDED';
+  /** 发布创建时该资源是否已被服务持有（决定是否属于本地复用） */
+  initialHeld: boolean;
+  createdAt: string;
+  recordedAt: string | null;
+  updatedAt: string;
+}
+
+/** 按发布编号查询的完整台账文档（热表或归档） */
+export interface LedgerDocument {
+  releaseId: number;
+  targetVersion: string;
+  /** true=明细已归档并从热表回收，当前数据来自归档 */
+  archived: boolean;
+  archivedAt?: string;
+  entryCount: number;
+  entries: LedgerEntry[];
+}

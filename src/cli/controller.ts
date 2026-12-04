@@ -1,11 +1,14 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { Store } from '../shared/store.ts';
 import { ReleaseEngine } from '../shared/release-engine.ts';
+import { LedgerStore } from '../shared/ledger.ts';
 import { Router, sendJson, readJsonBody, listen, httpJson } from '../shared/http.ts';
 import { log, parseArgs, nowIso } from '../shared/util.ts';
 import type {
   BatchStatus,
+  LedgerDocument,
   ReleaseProgress,
   ReleaseServiceStatus,
   ReleaseStatus,
@@ -16,16 +19,20 @@ import type {
 
 /**
  * 发布控制进程：
- *  - SQLite 持久化全部编排状态，重启后自动接着原进度跑
+ *  - SQLite 持久化全部编排状态与资源来源台账，重启后自动接着原进度跑、补齐缺账
  *  - 版本源地址是“软依赖”：探活失败即视为断开，编排继续靠服务间互传
  */
 class Controller {
   private readonly store: Store;
+  private readonly ledger: LedgerStore;
   private readonly engine: ReleaseEngine;
+  private readonly dataDir: string;
   private sourceUrl: string | null;
   private sourceOnline = false;
+  private ledgerRepairTimer: NodeJS.Timeout | null = null;
 
   constructor(dataDir: string, sourceUrl: string | null) {
+    this.dataDir = dataDir;
     this.sourceUrl = sourceUrl;
     this.store = new Store(`${dataDir}/controller.db`);
     this.store.exec(`
@@ -68,21 +75,50 @@ class Controller {
         message TEXT NOT NULL
       );
     `);
+    this.ledger = new LedgerStore(this.store, join(dataDir, 'archives'));
     this.engine = new ReleaseEngine(
       this.store,
       () => (this.sourceOnline ? this.sourceUrl : null),
       Number(process.env.RELEASE_TICK_MS ?? 300),
+      this.ledger,
     );
   }
 
   start(): void {
     this.engine.start();
     void this.probeSourceLoop();
+    this.startLedgerRepairLoop();
   }
 
   stop(): void {
     this.engine.stop();
+    if (this.ledgerRepairTimer) clearInterval(this.ledgerRepairTimer);
     this.store.close();
+  }
+
+  /**
+   * 台账补账循环：启动后先立即扫一次（覆盖“回包丢失 + 控制器重启”），
+   * 之后按 LEDGER_REPAIR_MS 周期扫描仍 PENDING 的账行。
+   * 验收脚本可用较大的 LEDGER_REPAIR_MS 制造确定性的断点窗口。
+   */
+  private startLedgerRepairLoop(): void {
+    const intervalMs = Number(process.env.LEDGER_REPAIR_MS ?? 500);
+    const sweep = async (): Promise<void> => {
+      try {
+        const r = await this.engine.repairLedger();
+        if (r.repaired > 0) {
+          this.engine.event(
+            0,
+            'LEDGER_REPAIRED',
+            `ledger gap repair filled ${r.repaired} entry/entries across ${r.groups} pending group(s)`,
+          );
+        }
+      } catch (err) {
+        log('controller', `ledger repair sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    };
+    setTimeout(() => void sweep(), 150);
+    this.ledgerRepairTimer = setInterval(() => void sweep(), intervalMs);
   }
 
   private async probeSourceLoop(): Promise<void> {
@@ -286,6 +322,85 @@ class Controller {
     router.add('POST', '/releases/:id/rollback', async (_req, res, _url, params) => {
       await this.engine.requestRollback(Number(params.id));
       sendJson(res, 202, await this.progress(Number(params.id)));
+    });
+
+    // ------------------------------------------------------------------
+    // 资源来源台账：按发布编号查询每台服务的每份目标资源的最终来源
+    // （本地复用 / 具体同伴 / 版本源）。查询只读控制器本地 SQLite/归档，
+    // 不访问现场服务与版本源，因此二者全离线时旧账仍可完整查询。
+    // ------------------------------------------------------------------
+
+    const loadLedger = async (releaseId: number): Promise<LedgerDocument | undefined> => {
+      const release = this.store.get<{ target_version: string }>(
+        'SELECT target_version FROM releases WHERE id = ?',
+        releaseId,
+      );
+      if (!release) return undefined;
+      const doc = this.ledger.documentFor(releaseId, release.target_version);
+      if (doc) return doc;
+      // 归档表缺失时的兜底：读取归档文件
+      const file = this.ledger.archiveFilePath(releaseId);
+      if (file) {
+        try {
+          return JSON.parse(await readFile(file, 'utf8')) as LedgerDocument;
+        } catch {
+          /* 无归档文件则返回空台账 */
+        }
+      }
+      return {
+        releaseId,
+        targetVersion: release.target_version,
+        archived: false,
+        entryCount: 0,
+        entries: [],
+      };
+    };
+
+    router.add('GET', '/releases/:id/ledger', async (_req, res, _url, params) => {
+      const doc = await loadLedger(Number(params.id));
+      if (!doc) return sendJson(res, 404, { error: 'release not found' });
+      sendJson(res, 200, doc);
+    });
+
+    /** 等价别名：GET /ledger?releaseId=1 */
+    router.add('GET', '/ledger', async (_req, res, url) => {
+      const id = Number(url.searchParams.get('releaseId') ?? url.searchParams.get('id'));
+      if (!Number.isInteger(id) || id <= 0) {
+        return sendJson(res, 400, { error: 'query parameter releaseId required' });
+      }
+      const doc = await loadLedger(id);
+      if (!doc) return sendJson(res, 404, { error: 'release not found' });
+      sendJson(res, 200, doc);
+    });
+
+    /**
+     * 归档某发布的完整台账：文档入 ledger_archives 表并写归档文件，
+     * 随后回收（删除）热表明细；之后查询自动落到归档，内容不丢。
+     */
+    router.add('POST', '/releases/:id/archive', async (_req, res, _url, params) => {
+      const id = Number(params.id);
+      const release = this.store.get<{ target_version: string }>(
+        'SELECT target_version FROM releases WHERE id = ?',
+        id,
+      );
+      if (!release) return sendJson(res, 404, { error: 'release not found' });
+      const doc = await this.ledger.archive(id, release.target_version);
+      this.engine.event(
+        id,
+        'LEDGER_ARCHIVED',
+        `ledger archived: ${doc.entryCount} entries moved to archive and reclaimed from hot store`,
+      );
+      sendJson(res, 200, { ok: true, ...doc });
+    });
+
+    router.add('GET', '/ledger/archives', async (_req, res) => {
+      sendJson(res, 200, { archives: this.ledger.listArchives() });
+    });
+
+    router.add('GET', '/ledger/archives/:id', async (_req, res, _url, params) => {
+      const doc = await loadLedger(Number(params.id));
+      if (!doc) return sendJson(res, 404, { error: 'release not found' });
+      sendJson(res, 200, doc);
     });
 
     return router;
