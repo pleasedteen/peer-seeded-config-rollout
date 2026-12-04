@@ -1,6 +1,7 @@
 import { Store } from './store.ts';
 import { httpJson } from './http.ts';
 import { nowIso } from './util.ts';
+import { manifestRevision, manifestKey } from './revision.ts';
 import type {
   BatchStatus,
   ReleaseServiceStatus,
@@ -13,6 +14,8 @@ import type {
 interface ReleaseRow {
   id: number;
   target_version: string;
+  target_revision: string;
+  target_manifest_key: string;
   status: ReleaseStatus;
   paused: number;
   manifest_body: string;
@@ -26,8 +29,10 @@ interface RServiceRow {
   service_id: string;
   batch_id: number;
   baseline_version: string | null;
+  baseline_revision: string | null;
   status: ReleaseServiceStatus;
   active_version: string | null;
+  active_revision: string | null;
 }
 
 interface BatchRow {
@@ -108,12 +113,23 @@ export class ReleaseEngine {
     );
   }
 
-  /** 新建发布：记录每台服务“本次发布前自己实际在用的版本”作为回退基线 */
+  /**
+   * 新建发布：把本次目标清单整份锁定进 releases.manifest_body，并记录锁定修订键；
+   * 随后记录每台服务“本次发布前自己实际在用的版本+修订”作为回退基线。
+   * 此后源端同名清单如何更新都与本发布无关，各批始终应用这份锁定内容。
+   */
   async createRelease(
     targetVersion: string,
     batchOrder: { batch: string; serviceIds: string[] }[],
     manifest: VersionManifest,
   ): Promise<number> {
+    const targetRevision = manifestRevision(manifest);
+    const targetKey = manifestKey(manifest);
+    if (manifest.version !== targetVersion) {
+      throw new Error(
+        `manifest version ${manifest.version} does not match targetVersion ${targetVersion}`,
+      );
+    }
     return await this.store.tx(async () => {
       const existing = this.activeRelease();
       if (existing) throw new Error(`release #${existing.id} is still in progress`);
@@ -131,9 +147,13 @@ export class ReleaseEngine {
       }
 
       const result = this.store.run(
-        `INSERT INTO releases (target_version, status, paused, manifest_body, baseline_body, created_at, updated_at)
-         VALUES (?, 'RUNNING', 0, ?, NULL, ?, ?)`,
+        `INSERT INTO releases
+           (target_version, target_revision, target_manifest_key, status, paused,
+            manifest_body, baseline_body, created_at, updated_at)
+         VALUES (?, ?, ?, 'RUNNING', 0, ?, NULL, ?, ?)`,
         targetVersion,
+        targetRevision,
+        targetKey,
         JSON.stringify(manifest),
         nowIso(),
         nowIso(),
@@ -149,24 +169,29 @@ export class ReleaseEngine {
           'WAITING',
         );
         for (const serviceId of b.serviceIds) {
-          // 直接读取服务当前真实生效版本作为回退基线
+          // 直接读取服务当前真实生效的“版本+修订”作为回退基线
           const state = (await httpJson('GET', byId.get(serviceId)!.baseUrl, '/state')) as ServiceState;
           this.store.run(
-            `INSERT INTO release_services (release_id, service_id, batch_id, baseline_version, status, active_version)
-             VALUES (?, ?, ?, ?, 'PREPARING', ?)`,
+            `INSERT INTO release_services
+               (release_id, service_id, batch_id, baseline_version, baseline_revision,
+                status, active_version, active_revision)
+             VALUES (?, ?, ?, ?, ?, 'PREPARING', ?, ?)`,
             releaseId,
             serviceId,
             batchResult.lastInsertRowid,
             state.activeVersion,
+            state.activeRevision ?? null,
             state.activeVersion,
+            state.activeRevision ?? null,
           );
         }
       }
       this.event(
         releaseId,
         'CREATED',
-        `release #${releaseId} targeting ${targetVersion}, ` +
-          `${batchOrder.length} batches: ${batchOrder.map((b) => b.batch).join(' -> ')}`,
+        `release #${releaseId} locked ${targetKey} (${manifest.blobs.length} resources), ` +
+          `${batchOrder.length} batches: ${batchOrder.map((b) => b.batch).join(' -> ')}; ` +
+          'later source updates to the same version name do not affect this release',
       );
       return releaseId;
     });
@@ -241,10 +266,13 @@ export class ReleaseEngine {
     const services = this.registry();
     const stateByService = await this.snapshotStates(services);
     const manifest = JSON.parse(release.manifest_body) as VersionManifest;
+    // 始终以创建时锁定的清单修订为准（DB 中持久化的键；旧库回退为现算）
+    const targetKey = release.target_manifest_key || manifestKey(manifest);
+    const targetRevision = release.target_revision || manifestRevision(manifest);
     const targetHashes = new Set(manifest.blobs.map((b) => b.hash));
 
-    // 1) 校准：以服务自身上报为准，刷新服务级状态与当前生效版本
-    this.reconcile(release, rServices, stateByService, targetHashes);
+    // 1) 校准：以服务自身上报的真实修订为准，刷新服务级状态与当前生效修订
+    this.reconcile(release, rServices, stateByService, targetKey, targetRevision, targetHashes);
 
     // 2) 放行规则：首批总是可放行；后续批次仅在前一批已 EFFECTIVE 时放行。
     //    暂停只挡住“新批次放行”，已放行的批次不受影响。
@@ -317,7 +345,7 @@ export class ReleaseEngine {
           nowIso(),
           release.id,
         );
-        this.event(release.id, 'COMPLETED', `release #${release.id} complete: every service runs ${release.target_version}`);
+        this.event(release.id, 'COMPLETED', `release #${release.id} complete: every service runs ${targetKey} (locked manifest)`);
       });
     }
   }
@@ -340,36 +368,53 @@ export class ReleaseEngine {
     return out;
   }
 
-  /** 用服务真实状态修正本地记录（控制器重启后尤其重要） */
+  /**
+   * 用服务真实状态修正本地记录（控制器重启后尤其重要）。
+   * 是否“已生效”按实际修订键判断：版本名相同但修订不同（源端换过同名清单）
+   * 绝不能被误判为目标已生效。
+   */
   private reconcile(
     release: ReleaseRow,
     rServices: RServiceRow[],
     states: Map<string, ServiceState>,
+    targetKey: string,
+    targetRevision: string,
     targetHashes: Set<string>,
   ): void {
     for (const rs of rServices) {
       const state = states.get(rs.service_id);
       if (!state) continue;
-      const isTarget = state.activeVersion === release.target_version;
+      const isTarget =
+        state.activeManifestKey === targetKey ||
+        (state.activeVersion === release.target_version &&
+          state.activeRevision != null &&
+          state.activeRevision === targetRevision);
       const hasAll = [...targetHashes].every((h) => state.blobs.some((b) => b.hash === h));
       let next: ReleaseServiceStatus = rs.status;
       if (rs.status === 'ROLLED_BACK') next = 'ROLLED_BACK';
       else if (isTarget) next = 'ACTIVE';
       else if (hasAll) next = rs.status === 'ACTIVE' ? 'ACTIVE' : 'READY';
       else next = 'PREPARING';
-      if (next !== rs.status || state.activeVersion !== rs.active_version) {
+      const liveRevision = state.activeRevision ?? null;
+      if (
+        next !== rs.status ||
+        state.activeVersion !== rs.active_version ||
+        liveRevision !== (rs.active_revision ?? null)
+      ) {
         this.store.run(
-          'UPDATE release_services SET status = ?, active_version = ? WHERE release_id = ? AND service_id = ?',
+          'UPDATE release_services SET status = ?, active_version = ?, active_revision = ? WHERE release_id = ? AND service_id = ?',
           next,
           state.activeVersion,
+          liveRevision,
           release.id,
           rs.service_id,
         );
         if (next === 'ACTIVE' && rs.status !== 'ACTIVE') {
-          this.event(release.id, 'SERVICE_ACTIVE', `${rs.service_id} now running ${release.target_version}`);
+          this.event(release.id, 'SERVICE_ACTIVE', `${rs.service_id} now running ${targetKey}`);
         }
         rs.status = next;
         rs.active_version = state.activeVersion;
+        rs.active_revision = liveRevision;
       }
     }
   }
@@ -426,11 +471,19 @@ export class ReleaseEngine {
       );
       return;
     }
+    const targetKey = manifestKey(manifest);
     try {
       const result = (await httpJson('POST', self.baseUrl, '/pull-and-activate', {
         manifest,
         sources,
-      })) as { fetchedHashes: string[]; activeVersion: string | null; state: ServiceState };
+      })) as {
+        fetchedHashes: string[];
+        switched: boolean;
+        activeVersion: string | null;
+        activeRevision: string | null;
+        activeManifestKey: string | null;
+        state: ServiceState;
+      };
       const fetched = result.fetchedHashes ?? [];
       if (fetched.length > 0) {
         this.event(
@@ -445,16 +498,29 @@ export class ReleaseEngine {
       }
       const nowHeld = new Set(result.state.blobs.map((b) => b.hash));
       const hasAll = manifest.blobs.every((b) => nowHeld.has(b.hash));
-      if (hasAll && result.activeVersion === manifest.version) {
+      const resultKey =
+        result.activeManifestKey ??
+        (result.activeVersion && result.activeRevision
+          ? `${result.activeVersion}@${result.activeRevision}`
+          : null);
+      if (hasAll && resultKey === targetKey) {
         this.store.run(
-          "UPDATE release_services SET status = 'ACTIVE', active_version = ? WHERE release_id = ? AND service_id = ?",
+          `UPDATE release_services SET status = 'ACTIVE', active_version = ?, active_revision = ?
+           WHERE release_id = ? AND service_id = ?`,
           result.activeVersion,
+          result.activeRevision ?? manifestRevision(manifest),
           releaseId,
           rs.service_id,
         );
+        rs.status = 'ACTIVE';
+        rs.active_version = result.activeVersion;
+        rs.active_revision = result.activeRevision ?? manifestRevision(manifest);
       } else if (hasAll) {
         this.store.run(
-          "UPDATE release_services SET status = 'READY' WHERE release_id = ? AND service_id = ?",
+          `UPDATE release_services SET status = 'READY', active_version = ?, active_revision = ?
+           WHERE release_id = ? AND service_id = ?`,
+          result.activeVersion,
+          result.activeRevision ?? null,
           releaseId,
           rs.service_id,
         );
@@ -486,14 +552,19 @@ export class ReleaseEngine {
       .filter((s) => states.has(s.id))
       .map((s) => s.baseUrl);
     const sources = sourceUrl ? [...peerSources, sourceUrl] : peerSources;
+    const targetKey = manifestKey(manifest);
     const results = await Promise.allSettled(
       members.map(async (rs) => {
         const svc = services.find((s) => s.id === rs.service_id)!;
         const result = (await httpJson('POST', svc.baseUrl, '/pull-and-activate', {
           manifest,
           sources,
-        })) as { activeVersion: string | null };
-        return { rs, activeVersion: result.activeVersion };
+        })) as {
+          activeVersion: string | null;
+          activeRevision: string | null;
+          activeManifestKey: string | null;
+        };
+        return { rs, result };
       }),
     );
     for (const r of results) {
@@ -501,14 +572,24 @@ export class ReleaseEngine {
         this.event(release.id, 'ACTIVATE_RETRY', `activation in ${batch.batch_name} failed, will retry: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`);
         continue;
       }
-      const { rs, activeVersion } = r.value;
-      if (activeVersion === release.target_version) {
+      const { rs, result } = r.value;
+      const resultKey =
+        result.activeManifestKey ??
+        (result.activeVersion && result.activeRevision
+          ? `${result.activeVersion}@${result.activeRevision}`
+          : null);
+      if (resultKey === targetKey) {
         this.store.run(
-          "UPDATE release_services SET status = 'ACTIVE', active_version = ? WHERE release_id = ? AND service_id = ?",
-          activeVersion,
+          `UPDATE release_services SET status = 'ACTIVE', active_version = ?, active_revision = ?
+           WHERE release_id = ? AND service_id = ?`,
+          result.activeVersion,
+          result.activeRevision ?? manifestRevision(manifest),
           release.id,
           rs.service_id,
         );
+        rs.status = 'ACTIVE';
+        rs.active_version = result.activeVersion;
+        rs.active_revision = result.activeRevision ?? manifestRevision(manifest);
       }
     }
   }
@@ -527,19 +608,33 @@ export class ReleaseEngine {
         const svc = services.find((s) => s.id === rs.service_id);
         if (!svc) return;
         const baseline = rs.baseline_version;
+        const baselineRevision = rs.baseline_revision;
         try {
+          let restoredRevision: string | null = baselineRevision;
           if (baseline === null) {
             // 发布前就没有生效版本的服务，本次也不应被切走过；直接标记
           } else {
-            await httpJson('POST', svc.baseUrl, '/activate', { version: baseline });
+            // 精确切回发布前该服务实际生效的那份“版本名@修订”完整清单；
+            // 清单与 blob 发布前就在本机，全程不访问版本源。
+            const rb = (await httpJson('POST', svc.baseUrl, '/activate', {
+              version: baseline,
+              revision: baselineRevision ?? undefined,
+            })) as { activeRevision?: string | null; activeManifestKey?: string | null };
+            restoredRevision = rb.activeRevision ?? baselineRevision;
           }
           this.store.run(
-            "UPDATE release_services SET status = 'ROLLED_BACK', active_version = ? WHERE release_id = ? AND service_id = ?",
+            `UPDATE release_services SET status = 'ROLLED_BACK', active_version = ?, active_revision = ?
+             WHERE release_id = ? AND service_id = ?`,
             baseline,
+            restoredRevision,
             release.id,
             rs.service_id,
           );
-          this.event(release.id, 'SERVICE_ROLLED_BACK', `${rs.service_id} restored ${baseline ?? '∅'}`);
+          this.event(
+            release.id,
+            'SERVICE_ROLLED_BACK',
+            `${rs.service_id} restored ${baseline ?? '∅'}${restoredRevision ? `@${restoredRevision}` : ''} (pre-release effective manifest)`,
+          );
         } catch (err) {
           pending++;
           this.event(

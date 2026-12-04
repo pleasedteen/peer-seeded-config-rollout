@@ -4,6 +4,7 @@ import { Store } from '../shared/store.ts';
 import { ReleaseEngine } from '../shared/release-engine.ts';
 import { Router, sendJson, readJsonBody, listen, httpJson } from '../shared/http.ts';
 import { log, parseArgs, nowIso } from '../shared/util.ts';
+import { manifestRevision, manifestKey } from '../shared/revision.ts';
 import type {
   BatchStatus,
   ReleaseProgress,
@@ -36,6 +37,8 @@ class Controller {
       CREATE TABLE IF NOT EXISTS releases (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         target_version TEXT NOT NULL,
+        target_revision TEXT NOT NULL DEFAULT '',
+        target_manifest_key TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL,
         paused INTEGER NOT NULL DEFAULT 0,
         manifest_body TEXT NOT NULL,
@@ -56,8 +59,10 @@ class Controller {
         service_id TEXT NOT NULL,
         batch_id INTEGER NOT NULL REFERENCES batches(id),
         baseline_version TEXT,
+        baseline_revision TEXT,
         status TEXT NOT NULL,
         active_version TEXT,
+        active_revision TEXT,
         PRIMARY KEY (release_id, service_id)
       );
       CREATE TABLE IF NOT EXISTS events (
@@ -68,11 +73,39 @@ class Controller {
         message TEXT NOT NULL
       );
     `);
+    this.migrateSchema();
     this.engine = new ReleaseEngine(
       this.store,
       () => (this.sourceOnline ? this.sourceUrl : null),
       Number(process.env.RELEASE_TICK_MS ?? 300),
     );
+  }
+
+  /** 为旧版控制器数据库补齐同名修订所需列（新库建表时已包含） */
+  private migrateSchema(): void {
+    const addColumn = (table: string, column: string, ddl: string): void => {
+      const cols = this.store.all<{ name: string }>(`PRAGMA table_info(${table})`);
+      if (!cols.some((c) => c.name === column)) {
+        this.store.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+      }
+    };
+    addColumn('releases', 'target_revision', "TEXT NOT NULL DEFAULT ''");
+    addColumn('releases', 'target_manifest_key', "TEXT NOT NULL DEFAULT ''");
+    addColumn('release_services', 'baseline_revision', 'TEXT');
+    addColumn('release_services', 'active_revision', 'TEXT');
+    // 旧发布行没有修订键：从锁定清单现算回填，保证重启后仍按原清单身份接续
+    const legacy = this.store.all<{ id: number; manifest_body: string }>(
+      "SELECT id, manifest_body FROM releases WHERE target_manifest_key = '' OR target_manifest_key IS NULL",
+    );
+    for (const row of legacy) {
+      const m = JSON.parse(row.manifest_body) as VersionManifest;
+      this.store.run(
+        'UPDATE releases SET target_revision = ?, target_manifest_key = ? WHERE id = ?',
+        manifestRevision(m),
+        manifestKey(m),
+        row.id,
+      );
+    }
   }
 
   start(): void {
@@ -130,6 +163,8 @@ class Controller {
           .reverse(),
       );
     const manifest = JSON.parse(release.manifest_body) as VersionManifest;
+    const targetRevision = release.target_revision || manifestRevision(manifest);
+    const targetManifestKey = release.target_manifest_key || manifestKey(manifest);
     const targetHashes = new Set(manifest.blobs.map((b) => b.hash));
 
     // 缺失资源实时向各服务核对，保证进度查询反映真实持有情况
@@ -147,6 +182,8 @@ class Controller {
     return {
       id: release.id,
       targetVersion: release.target_version,
+      targetRevision,
+      targetManifestKey,
       status: release.status as ReleaseStatus,
       paused: release.paused === 1,
       batchOrder: batches.map((b) => b.batch_name),
@@ -163,7 +200,8 @@ class Controller {
             return {
               serviceId: s.service_id,
               status: s.status as ReleaseServiceStatus,
-              activeVersion: s.active_version,
+              activeVersion: live?.activeVersion ?? s.active_version ?? null,
+              activeRevision: live?.activeRevision ?? s.active_revision ?? null,
               missingHashes: [...targetHashes].filter((h) => !held.has(h)),
             };
           }),
@@ -212,6 +250,8 @@ class Controller {
               serviceId: s.id,
               reachable: true,
               activeVersion: state.activeVersion,
+              activeRevision: state.activeRevision ?? null,
+              activeManifestKey: state.activeManifestKey ?? null,
               blobCount: state.blobs.length,
             };
           } catch (err) {
@@ -219,6 +259,8 @@ class Controller {
               serviceId: s.id,
               reachable: false,
               activeVersion: null,
+              activeRevision: null,
+              activeManifestKey: null,
               error: err instanceof Error ? err.message : String(err),
             };
           }
@@ -227,17 +269,42 @@ class Controller {
       sendJson(res, 200, { queriedAt: nowIso(), sourceOnline: this.sourceOnline, services: result });
     });
 
-    /** 直接向服务读取某服务当前已生效版本的完整配置 */
-    router.add('GET', '/services/:id/config', async (_req, res, _url, params) => {
+    /**
+     * 直接向服务读取某服务当前已生效修订的完整配置（每次返回一份完整清单）。
+     * 透传 ?version=&revision= 可精确读取服务本机存过的指定修订。
+     */
+    router.add('GET', '/services/:id/config', async (_req, res, url, params) => {
       const svc = this.engine.registry().find((s) => s.id === params.id);
       if (!svc) return sendJson(res, 404, { error: `service ${params.id} not registered` });
       try {
-        const config = await httpJson('GET', svc.baseUrl, '/config');
+        const config = await httpJson('GET', svc.baseUrl, `/config${url.search}`);
         sendJson(res, 200, config);
       } catch (err) {
         const status = (err as Error & { status?: number }).status ?? 502;
         sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
       }
+    });
+
+    /** 查看某次发布创建时锁定的清单（同名版本后续被源端更新也不影响这里） */
+    router.add('GET', '/releases/:id/manifest', async (_req, res, _url, params) => {
+      const row = this.store.get<{
+        manifest_body: string;
+        target_version: string;
+        target_revision: string;
+        target_manifest_key: string;
+      }>('SELECT manifest_body, target_version, target_revision, target_manifest_key FROM releases WHERE id = ?', Number(params.id));
+      if (!row) return sendJson(res, 404, { error: 'release not found' });
+      const manifest = JSON.parse(row.manifest_body) as VersionManifest;
+      const targetRevision = row.target_revision || manifestRevision(manifest);
+      const targetManifestKey = row.target_manifest_key || manifestKey(manifest);
+      sendJson(res, 200, {
+        releaseId: Number(params.id),
+        locked: true,
+        targetVersion: row.target_version,
+        targetRevision,
+        targetManifestKey,
+        manifest,
+      });
     });
 
     /** 创建发布：指定目标版本与批次顺序，清单从版本源获取（创建时要求源在线） */

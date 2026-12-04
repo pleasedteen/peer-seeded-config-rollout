@@ -24,7 +24,7 @@ const CONTROLLER = process.env.CONTROLLER ?? 'http://127.0.0.1:8080';
 function renderProgress(p: ReleaseProgress): string {
   const lines: string[] = [];
   lines.push(
-    `release #${p.id} target=${p.targetVersion} status=${p.status} paused=${p.paused}`,
+    `release #${p.id} target=${p.targetVersion}@${p.targetRevision} (locked ${p.targetManifestKey}) status=${p.status} paused=${p.paused}`,
   );
   for (const batch of p.batches) {
     lines.push(
@@ -32,7 +32,7 @@ function renderProgress(p: ReleaseProgress): string {
     );
     for (const s of batch.services) {
       lines.push(
-        `    - ${s.serviceId.padEnd(6)} ${s.status.padEnd(11)} active=${s.activeVersion ?? '∅'} ` +
+        `    - ${s.serviceId.padEnd(6)} ${s.status.padEnd(11)} active=${(s.activeVersion ?? '∅') + '@' + (s.activeRevision ?? '?')} ` +
           `missing=${s.missingHashes.length}`,
       );
     }

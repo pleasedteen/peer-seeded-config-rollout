@@ -15,20 +15,34 @@ export interface BlobInfo {
   size: number;
 }
 
-/** 一个版本的完整描述，文件本身按 manifest-<version>.json 存放于版本源 */
+/**
+ * 一个版本的完整描述，文件本身按 manifest-<version>.json 存放于版本源。
+ *
+ * 同一个版本名（version，例如 v3）下可以连续发布多份“配置修订”：源端会原地
+ * 更新 manifest-<version>.json，但每份清单用 revision 区分（显式标注，或缺省时
+ * 由清单内全部资源的 路径+哈希+大小 派生稳定指纹）。发布创建时控制器把当时的
+ * 整份清单锁定进 SQLite，之后源端再更新同名文件也不影响本次发布。
+ */
 export interface VersionManifest {
+  /** 版本名（可重复出现在多份修订中），例如 v3 */
   version: string;
+  /** 同名版本名下的修订标识，例如 r1 / r2；省略时按清单内容派生 */
+  revision?: string;
   blobs: BlobInfo[];
 }
 
 /** 本地服务对外报告的状态 */
 export interface ServiceState {
   id: string;
-  /** 当前已生效版本；尚未激活任何版本时为 null */
+  /** 当前已生效版本名；尚未激活任何版本时为 null */
   activeVersion: string | null;
+  /** 当前已生效的同名修订标识（与 activeVersion 共同定位一份完整清单） */
+  activeRevision: string | null;
+  /** 当前生效清单的稳定键 `version@revision` */
+  activeManifestKey: string | null;
   /** 已持有（按内容哈希去重）的资源 */
   blobs: { hash: string; size: number; refs: number }[];
-  /** 与当前生效版本清单对应的完整内容（逻辑路径 -> 哈希） */
+  /** 与当前生效版本修订清单对应的完整内容（逻辑路径 -> 哈希） */
   activeBlobs: { path: string; hash: string }[];
 }
 
@@ -55,7 +69,12 @@ export type ReleaseStatus =
 
 export interface ReleaseProgress {
   id: number;
+  /** 目标版本名（同名修订期间保持不变） */
   targetVersion: string;
+  /** 本次发布创建时锁定的清单修订标识 */
+  targetRevision: string;
+  /** 本次发布锁定的清单稳定键 `targetVersion@targetRevision` */
+  targetManifestKey: string;
   status: ReleaseStatus;
   paused: boolean;
   batchOrder: string[];
@@ -67,7 +86,10 @@ export interface ReleaseProgress {
     services: {
       serviceId: string;
       status: ReleaseServiceStatus;
+      /** 服务当前实际生效的版本名 */
       activeVersion: string | null;
+      /** 服务当前实际生效的修订标识（区分同名修订） */
+      activeRevision: string | null;
       missingHashes: string[];
     }[];
   }[];

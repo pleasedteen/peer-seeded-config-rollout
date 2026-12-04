@@ -17,6 +17,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { httpJson } from '../shared/http.ts';
 import { sleep } from '../shared/util.ts';
+import { manifestRevision } from '../shared/revision.ts';
 import type {
   ReleaseProgress,
   ServiceState,
@@ -190,12 +191,12 @@ async function main(): Promise<void> {
     return (versions as any).services.every((s: any) => s.activeVersion !== null);
   });
   const initial = (await httpJson('GET', CONTROLLER_URL, '/services/active-versions')) as any;
-  info('initial active versions: ' + initial.services.map((s: any) => `${s.serviceId}=${s.activeVersion}`).join(', '));
+  info('initial active versions: ' + initial.services.map((s: any) => `${s.serviceId}=${s.activeVersion}@${s.activeRevision}`).join(', '));
   const distinct = new Set(initial.services.map((s: any) => s.activeVersion));
   check(
-    '起始配置各不相同（至少两个版本并存）',
-    distinct.size >= 2,
-    `observed versions: ${[...distinct].join(', ')}`,
+    '起始配置各不相同（至少两个版本并存），且每台都带修订身份',
+    distinct.size >= 2 && initial.services.every((s: any) => typeof s.activeRevision === 'string' && s.activeRevision),
+    `observed versions: ${[...distinct].join(', ')}; revisions: ${initial.services.map((s: any) => s.activeRevision).join(', ')}`,
   );
   const sourceStatsBefore = await httpJson('GET', SOURCE_URL, '/stats') as { servedBlobs: number };
 
@@ -324,10 +325,11 @@ async function main(): Promise<void> {
     `${peerEvents.length} offline peer fetch event(s) recorded`,
   );
   const active = (await httpJson('GET', CONTROLLER_URL, '/services/active-versions')) as any;
+  const v3Revision = manifestRevision(v3Manifest);
   check(
-    '查询各服务实际在用版本：全部 v3',
-    active.services.every((s: any) => s.activeVersion === 'v3'),
-    active.services.map((s: any) => `${s.serviceId}=${s.activeVersion}`).join(', '),
+    '查询各服务实际在用版本：版本名全部 v3，修订身份全部与锁定清单一致',
+    active.services.every((s: any) => s.activeVersion === 'v3' && s.activeRevision === v3Revision),
+    active.services.map((s: any) => `${s.serviceId}=${s.activeVersion}@${s.activeRevision}`).join(', '),
   );
 
   section('5. 直接读取一致性：每次都拿到同一已生效版本的完整内容');
@@ -336,13 +338,14 @@ async function main(): Promise<void> {
   ) as any[];
   const consistent =
     reads.every((r) => r.version === 'v3') &&
+    reads.every((r) => r.revision === v3Revision && r.manifestKey === `v3@${v3Revision}`) &&
     reads.every((r) => JSON.stringify(r.files.map((f: any) => f.hash).sort()) ===
       JSON.stringify(reads[0]!.files.map((f: any) => f.hash).sort())) &&
     reads.every((r) => r.files.length === v3Manifest.blobs.length);
   check(
-    '五台服务的完整配置内容一致且与 v3 清单逐哈希吻合',
+    '五台服务的完整配置内容一致且与 v3 锁定清单逐哈希/逐修订吻合',
     consistent,
-    `${reads[0]!.files.length} resources/service, ${new Set(reads[0]!.files.map((f: any) => f.hash)).size} unique hashes`,
+    `${reads[0]!.files.length} resources/service, ${new Set(reads[0]!.files.map((f: any) => f.hash)).size} unique hashes; revision=${v3Revision} (content-derived)`,
   );
   const again = (await httpJson('GET', CONTROLLER_URL, '/services/svc-1/config')) as any;
   check(
@@ -358,9 +361,12 @@ async function main(): Promise<void> {
   await waitFor('rollback done', async () => (await getProgress(releaseId)).status === 'ROLLED_BACK');
   const afterRollback = (await httpJson('GET', CONTROLLER_URL, '/services/active-versions')) as any;
   check(
-    '回退后每台恢复发布前自己在用的版本（源离线）',
-    afterRollback.services.every((s: any, i: number) => s.activeVersion === initial.services[i]!.activeVersion),
-    afterRollback.services.map((s: any) => `${s.serviceId}=${s.activeVersion}`).join(', '),
+    '回退后每台精确恢复发布前自己在用的版本+修订（源离线）',
+    afterRollback.services.every((s: any, i: number) =>
+      s.activeVersion === initial.services[i]!.activeVersion &&
+      s.activeRevision === initial.services[i]!.activeRevision),
+    afterRollback.services.map((s: any, i: number) =>
+      `${s.serviceId}=${s.activeVersion}@${s.activeRevision}${s.activeRevision === initial.services[i]!.activeRevision ? '' : '(REV MISMATCH)'}`).join(', '),
   );
 
   // 源仍处于离线状态：创建发布会被控制器拒绝（拿不到目标清单），先验证这个保护
@@ -437,9 +443,11 @@ async function main(): Promise<void> {
   );
   const finalState = (await httpJson('GET', CONTROLLER_URL, '/services/active-versions')) as any;
   check(
-    '二次回退后仍精确恢复各自发布前版本',
-    finalState.services.every((s: any, i: number) => s.activeVersion === initial.services[i]!.activeVersion),
-    finalState.services.map((s: any) => `${s.serviceId}=${s.activeVersion}`).join(', '),
+    '二次回退后仍精确恢复各自发布前版本+修订',
+    finalState.services.every((s: any, i: number) =>
+      s.activeVersion === initial.services[i]!.activeVersion &&
+      s.activeRevision === initial.services[i]!.activeRevision),
+    finalState.services.map((s: any) => `${s.serviceId}=${s.activeVersion}@${s.activeRevision}`).join(', '),
   );
   const finalSourceStats = await httpJson('GET', SOURCE_URL, '/stats').catch(() => null);
   check(
