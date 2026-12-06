@@ -39,9 +39,15 @@ interface BatchRow {
   admitted: number;
 }
 
+/** 回退围栏已在服务端生效（或此前已设置过）时，服务返回 409 且带这个错误码 */
+export const FENCE_CONFLICT_STATUS = 409;
+
 /**
- * 发布编排引擎。所有状态都落在 SQLite，循环本身是无状态的：
- * 控制器进程被杀后重启，新建 Engine 加载同一数据库即可从原进度继续。
+ * 发布编排执行引擎（运行在独立的 executor 进程，不含任何 HTTP 服务端）。
+ *
+ * 所有状态都落在 SQLite，循环本身无状态：执行器进程被杀后重启，新建
+ * Engine 加载同一数据库即可从原进度继续。写命令（创建/暂停/恢复/回退）
+ * 由运维进程落库，本引擎只读取并执行——任一侧重启，已受理的命令仍有效。
  */
 export class ReleaseEngine {
   private ticking = false;
@@ -106,117 +112,6 @@ export class ReleaseEngine {
        WHERE status IN ('RUNNING','PAUSED','ROLLING_BACK')
        ORDER BY id DESC LIMIT 1`,
     );
-  }
-
-  /** 新建发布：记录每台服务“本次发布前自己实际在用的版本”作为回退基线 */
-  async createRelease(
-    targetVersion: string,
-    batchOrder: { batch: string; serviceIds: string[] }[],
-    manifest: VersionManifest,
-  ): Promise<number> {
-    return await this.store.tx(async () => {
-      const existing = this.activeRelease();
-      if (existing) throw new Error(`release #${existing.id} is still in progress`);
-      const services = this.registry();
-      const byId = new Map(services.map((s) => [s.id, s]));
-      const flatIds = batchOrder.flatMap((b) => b.serviceIds);
-      if (new Set(flatIds).size !== flatIds.length) {
-        throw new Error('a service appears in more than one batch');
-      }
-      const missing = flatIds.filter((id) => !byId.has(id));
-      if (missing.length > 0) throw new Error(`unknown services: ${missing.join(', ')}`);
-      const unhandled = services.map((s) => s.id).filter((id) => !flatIds.includes(id));
-      if (unhandled.length > 0) {
-        throw new Error(`all registered services must be covered, missing: ${unhandled.join(', ')}`);
-      }
-
-      const result = this.store.run(
-        `INSERT INTO releases (target_version, status, paused, manifest_body, baseline_body, created_at, updated_at)
-         VALUES (?, 'RUNNING', 0, ?, NULL, ?, ?)`,
-        targetVersion,
-        JSON.stringify(manifest),
-        nowIso(),
-        nowIso(),
-      );
-      const releaseId = result.lastInsertRowid;
-      for (let ord = 0; ord < batchOrder.length; ord++) {
-        const b = batchOrder[ord]!;
-        const batchResult = this.store.run(
-          'INSERT INTO batches (release_id, batch_name, ord, status, admitted) VALUES (?, ?, ?, ?, 0)',
-          releaseId,
-          b.batch,
-          ord,
-          'WAITING',
-        );
-        for (const serviceId of b.serviceIds) {
-          // 直接读取服务当前真实生效版本作为回退基线
-          const state = (await httpJson('GET', byId.get(serviceId)!.baseUrl, '/state')) as ServiceState;
-          this.store.run(
-            `INSERT INTO release_services (release_id, service_id, batch_id, baseline_version, status, active_version)
-             VALUES (?, ?, ?, ?, 'PREPARING', ?)`,
-            releaseId,
-            serviceId,
-            batchResult.lastInsertRowid,
-            state.activeVersion,
-            state.activeVersion,
-          );
-        }
-      }
-      this.event(
-        releaseId,
-        'CREATED',
-        `release #${releaseId} targeting ${targetVersion}, ` +
-          `${batchOrder.length} batches: ${batchOrder.map((b) => b.batch).join(' -> ')}`,
-      );
-      return releaseId;
-    });
-  }
-
-  async setPaused(releaseId: number, paused: boolean): Promise<void> {
-    const release = this.store.get<ReleaseRow>('SELECT * FROM releases WHERE id = ?', releaseId);
-    if (!release) throw new Error(`release #${releaseId} not found`);
-    if (release.status === 'COMPLETE' || release.status === 'ROLLED_BACK') {
-      throw new Error(`release #${releaseId} is terminal (${release.status})`);
-    }
-    await this.store.tx(() => {
-      this.store.run(
-        "UPDATE releases SET paused = ?, status = CASE WHEN status = 'ROLLING_BACK' THEN status ELSE 'PAUSED' END, updated_at = ? WHERE id = ?",
-        paused ? 1 : 0,
-        nowIso(),
-        releaseId,
-      );
-      if (!paused) {
-        this.store.run(
-          "UPDATE releases SET status = 'RUNNING', updated_at = ? WHERE id = ? AND status = 'PAUSED'",
-          nowIso(),
-          releaseId,
-        );
-      }
-      this.event(releaseId, paused ? 'PAUSED' : 'RESUMED', paused ? 'pause requested: new batches are blocked, in-flight batches will finish' : 'resumed: original batch order continues');
-    });
-  }
-
-  /**
-   * 回退本次发布：即使只生效了一部分、版本源离线也可执行。
-   * 每台服务只需切回发布前自己实际在用的版本，清单与 blob 发布前就在本机，
-   * 全程不访问版本源。
-   */
-  async requestRollback(releaseId: number): Promise<void> {
-    const release = this.store.get<ReleaseRow>('SELECT * FROM releases WHERE id = ?', releaseId);
-    if (!release) throw new Error(`release #${releaseId} not found`);
-    if (release.status === 'ROLLED_BACK') throw new Error('release already rolled back');
-    await this.store.tx(() => {
-      this.store.run(
-        "UPDATE releases SET status = 'ROLLING_BACK', updated_at = ? WHERE id = ?",
-        nowIso(),
-        releaseId,
-      );
-      this.event(
-        releaseId,
-        'ROLLBACK_STARTED',
-        'rollback requested; every service will restore its pre-release active version (source not required)',
-      );
-    });
   }
 
   // ------------------------------------------------------------------
@@ -340,7 +235,7 @@ export class ReleaseEngine {
     return out;
   }
 
-  /** 用服务真实状态修正本地记录（控制器重启后尤其重要） */
+  /** 用服务真实状态修正本地记录（执行器重启后尤其重要） */
   private reconcile(
     release: ReleaseRow,
     rServices: RServiceRow[],
@@ -377,7 +272,8 @@ export class ReleaseEngine {
   /**
    * 让单台服务备齐目标资源并切换：
    * 候选来源顺序 = 已持有相关资源的其它服务（P2P，先试） + 版本源（最后兜底）。
-   * 服务自己做去重与原子激活，控制器这层失败就留给下一轮 tick 重试。
+   * 服务自己做去重与原子激活，执行器这层失败就留给下一轮 tick 重试。
+   * 携带 fenceReleaseId：一旦该发布进入回退，服务端围栏会直接拒绝迟到切换。
    */
   private async ensurePrepared(
     releaseId: number,
@@ -430,6 +326,7 @@ export class ReleaseEngine {
       const result = (await httpJson('POST', self.baseUrl, '/pull-and-activate', {
         manifest,
         sources,
+        fenceReleaseId: releaseId,
       })) as { fetchedHashes: string[]; activeVersion: string | null; state: ServiceState };
       const fetched = result.fetchedHashes ?? [];
       if (fetched.length > 0) {
@@ -460,6 +357,11 @@ export class ReleaseEngine {
         );
       }
     } catch (err) {
+      if ((err as Error & { status?: number }).status === FENCE_CONFLICT_STATUS) {
+        // 回退围栏已生效：该发布的迟到切换被服务挡下，等待回退 tick 处理，不再重试
+        this.event(releaseId, 'SWITCH_FENCED', `${rs.service_id} rejected a late switch for rolled-back release #${releaseId}`);
+        return;
+      }
       this.event(
         releaseId,
         'FETCH_RETRY',
@@ -492,13 +394,19 @@ export class ReleaseEngine {
         const result = (await httpJson('POST', svc.baseUrl, '/pull-and-activate', {
           manifest,
           sources,
+          fenceReleaseId: release.id,
         })) as { activeVersion: string | null };
         return { rs, activeVersion: result.activeVersion };
       }),
     );
     for (const r of results) {
       if (r.status !== 'fulfilled') {
-        this.event(release.id, 'ACTIVATE_RETRY', `activation in ${batch.batch_name} failed, will retry: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`);
+        const reason = r.reason as Error & { status?: number };
+        if (reason?.status === FENCE_CONFLICT_STATUS) {
+          this.event(release.id, 'SWITCH_FENCED', `activation in ${batch.batch_name} rejected by rollback fence`);
+          continue;
+        }
+        this.event(release.id, 'ACTIVATE_RETRY', `activation in ${batch.batch_name} failed, will retry: ${reason instanceof Error ? reason.message : String(reason)}`);
         continue;
       }
       const { rs, activeVersion } = r.value;
@@ -513,7 +421,12 @@ export class ReleaseEngine {
     }
   }
 
-  /** 回退循环：逐台切回基线版本，不访问版本源，失败无限重试直到全部完成 */
+  /**
+   * 回退循环：先在每台服务上设置“回退围栏”，再切回基线版本。
+   * 围栏持久化在服务本机，此后本次发布的任何迟到切换请求都被拒绝，
+   * 因此即使执行器/运维端重启、或在途请求晚到，恢复后的配置都不会被改掉。
+   * 全程只访问服务本机已存清单与 blob，不访问版本源；失败无限重试直到完成。
+   */
   private async tickRollback(release: ReleaseRow): Promise<void> {
     const services = this.registry();
     const rServices = this.store.all<RServiceRow>(
@@ -528,9 +441,16 @@ export class ReleaseEngine {
         if (!svc) return;
         const baseline = rs.baseline_version;
         try {
-          if (baseline === null) {
-            // 发布前就没有生效版本的服务，本次也不应被切走过；直接标记
-          } else {
+          // 1) 先立围栏（幂等：已设置时服务返回 409，视为成功继续）
+          try {
+            await httpJson('POST', svc.baseUrl, '/fence', { releaseId: release.id });
+          } catch (fenceErr) {
+            if ((fenceErr as Error & { status?: number }).status !== FENCE_CONFLICT_STATUS) {
+              throw fenceErr;
+            }
+          }
+          // 2) 再切回发布前自己实际在用的版本（blob 不 GC，离线也在本机）
+          if (baseline !== null) {
             await httpJson('POST', svc.baseUrl, '/activate', { version: baseline });
           }
           this.store.run(
@@ -562,7 +482,7 @@ export class ReleaseEngine {
             nowIso(),
             release.id,
           );
-          this.event(release.id, 'ROLLBACK_COMPLETE', 'all services restored to pre-release versions');
+          this.event(release.id, 'ROLLBACK_COMPLETE', 'all services restored to pre-release versions and fenced against late switches');
         });
       }
     }

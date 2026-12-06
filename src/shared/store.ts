@@ -10,8 +10,10 @@ import { DatabaseSync } from 'node:sqlite';
  */
 export class Store {
   readonly db: DatabaseSync;
+  readonly path: string;
 
   constructor(path: string) {
+    this.path = path;
     mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL;');

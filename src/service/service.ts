@@ -46,6 +46,10 @@ class LocalService {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         version TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS fenced_releases (
+        release_id INTEGER PRIMARY KEY,
+        fenced_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -60,6 +64,15 @@ class LocalService {
   private activeVersion(): string | null {
     const row = this.store.get<{ version: string }>('SELECT version FROM active WHERE id = 1');
     return row?.version ?? null;
+  }
+
+  /** 该发布是否已被回退围栏挡下（持久化，服务重启后依然有效） */
+  private isFenced(releaseId: number): boolean {
+    const row = this.store.get<{ release_id: number }>(
+      'SELECT release_id FROM fenced_releases WHERE release_id = ?',
+      releaseId,
+    );
+    return row !== undefined;
   }
 
   private blobPath(hash: string): string {
@@ -120,6 +133,9 @@ class LocalService {
       )
       .map((r) => ({ hash: r.hash, size: r.size, refs: r.refs }));
     const activeManifest = active ? this.manifest(active) : undefined;
+    const fencedReleases = this.store
+      .all<{ release_id: number }>('SELECT release_id FROM fenced_releases ORDER BY release_id')
+      .map((r) => r.release_id);
     return {
       id: this.id,
       activeVersion: active,
@@ -127,6 +143,7 @@ class LocalService {
       activeBlobs: activeManifest
         ? activeManifest.blobs.map((b) => ({ path: b.path, hash: b.hash }))
         : [],
+      fencedReleases,
     };
   }
 
@@ -217,15 +234,27 @@ class LocalService {
     /**
      * 控制器驱动的主操作：给出版本清单 + 候选来源，服务自行补齐资源后激活。
      * 幂等：资源已齐 / 已是该版本时直接返回成功。
+     *
+     * 回退围栏：若请求携带的 fenceReleaseId 已被本服务标记为“回退”，
+     * 直接 409 拒绝且不做任何修改——保证回退完成后，本次发布迟到的在途
+     * 切换请求无法再改掉已恢复的配置。不带该字段的旧客户端行为不变。
      */
     router.add('POST', '/pull-and-activate', async (req, res) => {
       const body = (await readJsonBody(req)) as {
         manifest: VersionManifest;
         sources: string[];
+        fenceReleaseId?: number;
       };
-      const { manifest, sources } = body;
+      const { manifest, sources, fenceReleaseId } = body;
       if (!manifest?.version || !Array.isArray(manifest.blobs) || !Array.isArray(sources)) {
         return sendJson(res, 400, { error: 'manifest and sources[] required' });
+      }
+      if (fenceReleaseId !== undefined && this.isFenced(fenceReleaseId)) {
+        return sendJson(res, 409, {
+          error: `release #${fenceReleaseId} has been rolled back on this service; late switch rejected`,
+          fencedReleaseId: fenceReleaseId,
+          activeVersion: this.activeVersion(),
+        });
       }
       const held = new Set(
         this.store.all<{ hash: string }>('SELECT hash FROM blobs').map((r) => r.hash),
@@ -255,6 +284,33 @@ class LocalService {
         activeVersion: after.activeVersion,
         state: after,
       });
+    });
+
+    /**
+     * 回退围栏：执行器在驱动某发布回退前逐台调用。标记持久化在服务本机，
+     * 幂等（重复设置返回 409，调用方按“已围栏”处理）。设置后，该发布的
+     * 任何迟到 pull-and-activate 都在触碰任何状态之前被拒绝。
+     */
+    router.add('POST', '/fence', async (req, res) => {
+      const body = (await readJsonBody(req)) as { releaseId?: number };
+      const releaseId = Number(body.releaseId);
+      if (!Number.isInteger(releaseId)) {
+        return sendJson(res, 400, { error: 'integer releaseId required' });
+      }
+      if (this.isFenced(releaseId)) {
+        return sendJson(res, 409, {
+          error: `release #${releaseId} already fenced`,
+          releaseId,
+          activeVersion: this.activeVersion(),
+        });
+      }
+      this.store.run(
+        'INSERT INTO fenced_releases (release_id, fenced_at) VALUES (?, ?)',
+        releaseId,
+        nowIso(),
+      );
+      log(this.id, `rollback fence installed for release #${releaseId}`);
+      sendJson(res, 200, { ok: true, releaseId, activeVersion: this.activeVersion() });
     });
 
     /** 回退：激活本服务此前存过的旧版本清单（blob 不做 GC，离线也可回退） */

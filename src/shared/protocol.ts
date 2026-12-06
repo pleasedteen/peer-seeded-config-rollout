@@ -30,6 +30,18 @@ export interface ServiceState {
   blobs: { hash: string; size: number; refs: number }[];
   /** 与当前生效版本清单对应的完整内容（逻辑路径 -> 哈希） */
   activeBlobs: { path: string; hash: string }[];
+  /**
+   * 已被“回退围栏”挡下的发布 id 列表：这些发布的迟到切换请求会被服务拒绝，
+   * 保证回退完成后的生效版本不会再被本次发布的在途请求改掉。
+   */
+  fencedReleases: number[];
+}
+
+/** 控制器 -> 服务的拉取并切换请求（fenceReleaseId 用于回退围栏，缺省视为旧客户端） */
+export interface PullActivateRequest {
+  manifest: VersionManifest;
+  sources: string[];
+  fenceReleaseId?: number;
 }
 
 /** 发布中的服务状态（控制器视角） */

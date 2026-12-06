@@ -1,11 +1,39 @@
 # 分批发布工具（Batch Release Tool）
 
 面向一组独立运行的本地服务的分批发布系统。版本源从项目自带的本地目录提供配置，
-资源按内容（SHA-256）寻址；支持服务间互传补齐、批次门控、暂停/恢复、控制进程
-重启接续，以及版本源离线时的发布与回退。
+资源按内容（SHA-256）寻址；支持服务间互传补齐、批次门控、暂停/恢复、**控制器
+两侧（运维 HTTP 端 / 发布执行器）独立重启接续**，以及版本源离线时的发布与回退。
 
 运行时**零第三方依赖**：仅使用 Node.js 内置能力（`node:http`、`node:sqlite`、
 原生 TypeScript 类型擦除）。`node_modules` 里只有类型检查用的 TypeScript。
+
+## 进程拆分：运维端与执行器可独立重启
+
+控制器侧拆成两个**独立进程**，共享同一个 SQLite 文件（`controller.db`，WAL 多进程
+并发）：
+
+| 进程 | 入口 | 职责 | 是否监听 HTTP |
+| --- | --- | --- | --- |
+| 运维端 ops-server | `src/cli/ops-server.ts` | 全部运维 HTTP 接口；写命令只落库 | 是（端口同旧控制器，默认 8080） |
+| 执行器 executor | `src/cli/executor.ts` | 源探活 + 无状态编排引擎，读库驱动各服务 | 否（无端口） |
+
+- **停运维端不影响在途发布**：编排全在执行器，运维端只是命令入口与查询视图。
+- **停执行器时运维端仍可用**：进度查询实时直读各服务；暂停/回退只写库即可受理，
+  执行器重启后从库里接续，已受理命令不丢、不重放出错（幂等）。
+- **任一侧重启后已受理命令仍有效**：创建/暂停/恢复/回退都是持久化状态位，引擎
+  每轮 tick 以库与服务真实状态 reconcile，循环本身无内存态。
+- **原单进程方式继续可用**：`src/cli/controller.ts` 在同一进程里装配两边，CLI 参数、
+  HTTP 接口、SQLite 文件位置与旧版完全一致，已有 `data/` 数据直接打开即用。
+- **多进程冷启动安全**：两个进程同时打开一个全新库时，`src/shared/db.ts` 用文件
+  引导锁把“建库 + 建表 + WAL checkpoint + 干净关闭”串行化，规避 node:sqlite
+  多进程同时附加全新 WAL 库时的快照冻结竞争（详见 `db.ts` 注释）。
+
+### 回退围栏（迟到切换改不了已恢复配置）
+
+执行器驱动回退时，先对每台服务调用 `POST /fence` 再切回基线版本。围栏持久化在
+服务本机 `fenced_releases` 表；此后该发布任何迟到的 `pull-and-activate`（携带同一
+`fenceReleaseId`）都会在触碰任何状态前被服务以 409 拒绝。因此发布部分生效后即使
+断开版本源也能回退，且在途/迟到的本次切换无法把已恢复的配置再改掉。
 
 ## 需求与实现对照
 
@@ -23,8 +51,11 @@
 | 暂停只挡新批次，已放行批次可完成 | 暂停位只作用于“放行”步骤；已放行批次的准备与切换循环照常运行 |
 | 恢复后按原顺序推进 | 批次顺序持久化（`ord` 列），恢复后仍按序放行/切换 |
 | 控制进程重启后接着原进度跑 | 全部编排状态在 SQLite；引擎循环无状态，重启后从库中重建并继续 |
+| 运维端与执行器拆成可独立重启的进程 | `ops-server.ts`（HTTP/命令落库）与 `executor.ts`（引擎/探活，无端口）共享一个 WAL 库，经 `db.ts` 引导锁冷启动 |
+| 停运维端不影响在途发布；停执行器仍可查进度、受理暂停/回退 | 编排只在执行器；运维端查询直读服务、命令只写库，执行器重启后接续已受理命令 |
 | 重启前暂停的仍保持暂停 | `paused` 落库，重启不重置 |
 | 下次发布前可回退；部分生效、源离线也能回退 | 每台服务记录发布前实际版本为基线；回退只在本机切回旧清单，blob 不 GC，全程不访问版本源 |
+| 迟到的本次切换改不了已恢复配置 | 回退围栏 `POST /fence` 持久化在服务本机，围栏后同发布的 `pull-and-activate` 一律 409 |
 
 ## 目录结构
 
@@ -37,14 +68,23 @@ config/
   release-plan.json               示例目标版本与三批顺序
 src/
   shared/                         协议类型、HTTP 工具、SQLite 封装、发布引擎
+    db.ts                         多进程共享库的引导锁（冷启动安全）
+    schema.ts                     控制器侧建表（ops-server/executor/controller 共用）
+    source-watcher.ts             版本源探活（执行器后台循环 / 运维端按需缓存探活）
+    release-commands.ts           创建/暂停/恢复/回退命令与进度视图（运维端落库）
+    release-engine.ts             无状态编排引擎（执行器运行，含回退围栏）
+    ops-api.ts                    与旧控制器完全相同的运维 HTTP 路由工厂
   source/source.ts                版本源进程（带宽受限的目录 HTTP 服务）
-  service/service.ts              本地服务进程（持有 blob、P2P、原子切换、一致读取）
+  service/service.ts              本地服务进程（持有 blob、P2P、原子切换、围栏、一致读取）
   cli/
-    controller.ts                 发布控制进程（API + 引擎装配 + 源探活）
+    ops-server.ts                 运维 HTTP 进程（独立可重启）
+    executor.ts                   发布执行器进程（无端口，独立可重启）
+    controller.ts                 单进程兼容模式（同进程装配上面两者，旧启动方式）
     generate-fixtures.ts          生成 config/ 下的夹具
     seed.ts                       按 services.json 初始化各服务起始版本
     ops.ts                        运维操作 CLI
-    demo.ts                       端到端演示/验收测试（一条命令）
+    demo.ts                       单进程端到端演示/验收测试（一条命令）
+    demo-split.ts                 拆分架构验收测试（独立重启、命令接续、断源回退）
 data/                             运行期 SQLite 与 blob（gitignore，自动生成）
 ```
 
@@ -56,25 +96,27 @@ data/                             运行期 SQLite 与 blob（gitignore，自动
 ## 一条命令跑测试/演示
 
 ```bash
-npm install        # 可选，仅类型检查依赖；运行演示本身不需要
-npm test           # 等价于 node --no-warnings src/cli/demo.ts
+npm install          # 可选，仅类型检查依赖；运行演示本身不需要
+npm test             # 单进程架构：node --no-warnings src/cli/demo.ts
+npm run test:split   # 拆分架构：node --no-warnings src/cli/demo-split.ts
 ```
 
-该命令在本机约 **10 秒**完成（预算 80 秒，依赖安装时间另计），自动：
+`npm run test:split` 在本机约 **8–12 秒**完成（预算 80 秒），自动：
 
-1. 生成夹具并拉起 1 个版本源 + 5 台服务 + 1 个控制器（7 个进程）
-2. 播种为 v1/v2 混合起始状态
-3. 创建指向 v3 的三批发布，先放行首批再暂停，验证暂停语义
-4. 杀死版本源，验证“合起来有齐、单台没有整套”，离线靠服务互传完成发布
-5. 校验完整配置读取的一致性与可重复性
-6. 离线回退到各自发布前版本
-7. 验证源离线时拒绝创建发布、控制器重启后保持暂停并接续完成、再次回退
-8. 输出 19 项 `✅/❌` 检查与汇总，全部通过退出码为 0
+1. 生成/复用夹具并拉起 1 个版本源 + 5 台服务 + **运维端 + 执行器两个独立进程**（8 个进程）
+2. 播种为 v1/v2 混合起始状态，展示各服务实际在用版本
+3. 创建指向 v3 的三批发布，验证“暂停只拦新批次、已放行批次跑完”
+4. **停运维端**验证在途发布不受影响，再重启运维端确认进度不丢、恢复后按原顺序完成
+5. **停执行器**验证运维端仍能查进度、受理暂停与回退（命令落库）；重启执行器后已受理命令接续
+6. 制造“部分生效”后杀死版本源，离线回退到各服务发布前各自版本
+7. 直读各服务完整配置，逐哈希比对各自基线清单；验证迟到切换被回退围栏 409 拒绝
+8. 输出 19 项 `✅/❌` 检查与汇总，全部通过退出码为 0，任一断言失败退出码非 0
 
-子进程日志默认静默（仅异常退出时打印尾部日志）；需要观察逐 blob 传输等
-细节时加 `VERBOSE=1 npm test`。
+子进程日志默认静默（仅异常退出时打印尾部日志）；需要观察细节时加 `VERBOSE=1`。
 
 ## 手工启动与操作
+
+### 拆分模式（推荐，两侧可独立重启）
 
 ```bash
 # 0. 生成项目自带配置（config/ 已随仓库提供，可重新生成）
@@ -89,14 +131,29 @@ for i in 1 2 3 4 5; do
   node --no-warnings src/service/service.ts --id=svc-$i --port=820$i --data-dir=data/svc-$i &
 done
 
-# 3. 发布控制器（--registry 可直接载入项目自带注册表）
-node --no-warnings src/cli/controller.ts --port=8080 \
+# 3a. 运维 HTTP 进程（端口、API 与旧控制器一致）
+node --no-warnings src/cli/ops-server.ts --port=8080 \
   --data-dir=data/controller --source=http://127.0.0.1:8101 \
   --registry=config/services.json
+
+# 3b. 发布执行器进程（无 HTTP 端口；与运维端打开同一个 --data-dir）
+node --no-warnings src/cli/executor.ts \
+  --data-dir=data/controller --source=http://127.0.0.1:8101
 
 # 4. 播种起始版本（v1/v2）
 node --no-warnings src/cli/seed.ts --source=http://127.0.0.1:8101 \
   --services=config/services.json
+```
+
+两个进程都可单独 `kill` 后用相同 `--data-dir` 重启；先启动任一侧都行（引导锁保证
+冷启动安全），另一侧到位后系统自然恢复完整能力。
+
+### 单进程兼容模式（旧启动方式，行为不变）
+
+```bash
+node --no-warnings src/cli/controller.ts --port=8080 \
+  --data-dir=data/controller --source=http://127.0.0.1:8101 \
+  --registry=config/services.json
 ```
 
 运维操作（也可直接用 curl 调同名 HTTP API）：
@@ -135,8 +192,10 @@ node --no-warnings src/cli/controller.ts --port=8080 \
 | `GET  /services/:id/config` | 透传读取服务当前生效版本的完整配置 |
 | `POST /releases` | 创建发布 `{targetVersion, batchOrder:[{batch, serviceIds}]}` |
 | `GET  /releases` / `GET /releases/:id` | 发布列表 / 详细进度（含事件流与实时缺失哈希） |
-| `POST /releases/:id/pause` `/resume` `/rollback` | 暂停、恢复、回退 |
-| 服务端 `POST /pull-and-activate` | 给清单+候选来源，服务自行补 blob 并原子激活（幂等） |
+| `POST /releases/:id/pause` `/resume` `/rollback` | 暂停、恢复、回退（命令落库即可受理，执行器不在线也不丢） |
+| 服务端 `POST /pull-and-activate` | 给清单+候选来源，服务自行补 blob 并原子激活（幂等；带 `fenceReleaseId` 时受围栏约束） |
+| 服务端 `POST /fence` | 回退围栏：标记某发布已回退，此后其迟到切换一律 409（持久化、幂等） |
+| 服务端 `POST /activate` | 回退到本机已存的旧版本（不访问版本源） |
 | 服务端 `GET  /blobs/:hash` | P2P 资源出口 |
 | 版本源 `GET /manifests/:version`、`GET /blobs/:hash`、`GET /stats` | 清单、资源、带宽统计 |
 
@@ -151,10 +210,16 @@ node --no-warnings src/cli/controller.ts --port=8080 \
 - **一致性读取**：服务端激活只更新 `active` 表一行（SQLite 原子），读取路径枚举
   清单并逐文件校验哈希，任何时刻读到的都是某个完整版本。
 - **重启接续**：引擎不保留内存态进度，每轮 tick 以服务真实 `/state` 为准做
-  reconcile，因此控制器被杀/重启后行为与未中断一致，暂停位也从库中恢复。
-- **离线回退**：发布创建时逐台记录基线版本；服务不做 blob GC，旧版本清单与资源
-  一直在本机。回退路径不需要版本源，部分生效时未切换的服务切回基线、已切换的
-  同样切回，最终每台都恢复发布前自己实际在用的版本。
+  reconcile，因此执行器或运维端被杀/重启后行为与未中断一致，暂停位也从库中恢复。
+  写命令与执行引擎分处两个进程、只经 SQLite 耦合，故任一侧重启都不影响另一侧。
+- **离线回退与围栏**：发布创建时逐台记录基线版本；服务不做 blob GC，旧版本清单与
+  资源一直在本机。回退先立持久化围栏再切回基线，全程不访问版本源：部分生效时未
+  切换的服务切回基线、已切换的同样切回，最终每台都恢复发布前自己实际在用的版本，
+  且该发布的迟到切换请求会被围栏拒绝，无法再次改动配置。
+- **多进程冷启动引导**：ops-server 与 executor 共享一个 WAL 库，`openSharedStore`
+  用 `O_EXCL` 锁文件串行化首次建库，持锁方建表后 `wal_checkpoint(TRUNCATE)` 并干净
+  关闭再放锁，规避两个进程同时附加全新 WAL 库时的快照冻结；之后的并发读写交给
+  SQLite WAL + `busy_timeout` 处理。
 
 ## 类型检查
 
