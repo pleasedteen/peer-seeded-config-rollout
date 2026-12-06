@@ -15,6 +15,12 @@ import type {
 } from '../shared/protocol.ts';
 
 /**
+ * 控制器访问服务/版本源的超时。“单台服务请求卡住”不应该拖住健康检查、
+ * 进度查询、实际版本查询等任何对外接口。
+ */
+const PROBE_TIMEOUT_MS = Number(process.env.RELEASE_PROBE_TIMEOUT_MS ?? 800);
+
+/**
  * 发布控制进程：
  *  - SQLite 持久化全部编排状态，重启后自动接着原进度跑
  *  - 版本源地址是“软依赖”：探活失败即视为断开，编排继续靠服务间互传
@@ -68,6 +74,15 @@ class Controller {
         message TEXT NOT NULL
       );
     `);
+    // 向后兼容旧库：补齐栅栏相关列（已存在则忽略）
+    this.addColumnIfMissing('releases', 'rollback_requested_at_status', 'TEXT');
+    this.addColumnIfMissing('releases', 'fence', 'INTEGER NOT NULL DEFAULT 0');
+    this.addColumnIfMissing('release_services', 'rollback_fence', 'INTEGER NOT NULL DEFAULT 0');
+    // 给已有发布补一个栅栏值（按 id 递增），保证升级后新回退仍然单调
+    this.store.run(
+      `UPDATE releases SET fence = id * 2
+       WHERE fence = 0`,
+    );
     this.engine = new ReleaseEngine(
       this.store,
       () => (this.sourceOnline ? this.sourceUrl : null),
@@ -83,6 +98,14 @@ class Controller {
   stop(): void {
     this.engine.stop();
     this.store.close();
+  }
+
+  /** 旧库迁移：列不存在才加，避免 ALTER TABLE 报错 */
+  private addColumnIfMissing(table: string, column: string, decl: string): void {
+    const cols = this.store.all<{ name: string }>(`PRAGMA table_info(${table})`);
+    if (!cols.some((c) => c.name === column)) {
+      this.store.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+    }
   }
 
   private async probeSourceLoop(): Promise<void> {
@@ -132,14 +155,18 @@ class Controller {
     const manifest = JSON.parse(release.manifest_body) as VersionManifest;
     const targetHashes = new Set(manifest.blobs.map((b) => b.hash));
 
-    // 缺失资源实时向各服务核对，保证进度查询反映真实持有情况
+    // 缺失资源实时向各服务核对，保证进度查询反映真实持有情况；
+    // 单台服务卡住时用超时兜底，绝不让查询接口本身被拖住。
     const liveStates = new Map<string, ServiceState>();
     await Promise.all(
       this.engine.registry().map(async (entry) => {
         try {
-          liveStates.set(entry.id, (await httpJson('GET', entry.baseUrl, '/state')) as ServiceState);
+          liveStates.set(
+            entry.id,
+            (await httpJson('GET', entry.baseUrl, '/state', undefined, PROBE_TIMEOUT_MS)) as ServiceState,
+          );
         } catch {
-          /* 不可达时沿用上一轮持久化状态 */
+          /* 不可达/卡住时沿用上一轮持久化状态 */
         }
       }),
     );
@@ -149,6 +176,8 @@ class Controller {
       targetVersion: release.target_version,
       status: release.status as ReleaseStatus,
       paused: release.paused === 1,
+      rollbackRequestedAtStatus: (release.rollback_requested_at_status ?? null) as ReleaseStatus | null,
+      fence: Number(release.fence ?? 0),
       batchOrder: batches.map((b) => b.batch_name),
       batches: batches.map((b) => ({
         batch: b.batch_name,
@@ -207,11 +236,12 @@ class Controller {
       const result = await Promise.all(
         services.map(async (s) => {
           try {
-            const state = (await httpJson('GET', s.baseUrl, '/state')) as ServiceState;
+            const state = (await httpJson('GET', s.baseUrl, '/state', undefined, PROBE_TIMEOUT_MS)) as ServiceState;
             return {
               serviceId: s.id,
               reachable: true,
               activeVersion: state.activeVersion,
+              fence: state.fence,
               blobCount: state.blobs.length,
             };
           } catch (err) {
@@ -219,6 +249,7 @@ class Controller {
               serviceId: s.id,
               reachable: false,
               activeVersion: null,
+              fence: null,
               error: err instanceof Error ? err.message : String(err),
             };
           }

@@ -30,6 +30,12 @@ export interface ServiceState {
   blobs: { hash: string; size: number; refs: number }[];
   /** 与当前生效版本清单对应的完整内容（逻辑路径 -> 哈希） */
   activeBlobs: { path: string; hash: string }[];
+  /**
+   * 服务本地持久化的切换栅栏（fencing epoch）。
+   * 任何带 fence 的切换请求，其 fence 若小于等于已落库的栅栏值即被拒绝；
+   * 回退会把栅栏抬高，因此迟到/重送的旧切换不会覆盖已确认的回退。
+   */
+  fence: number;
 }
 
 /** 发布中的服务状态（控制器视角） */
@@ -37,6 +43,7 @@ export type ReleaseServiceStatus =
   | 'PREPARING' // 资源尚未备齐
   | 'READY' // 目标版本资源已全部持有，等待切换
   | 'ACTIVE' // 目标版本已生效
+  | 'PENDING_ROLLBACK' // 已要求回退，但服务当前不可达，等它恢复可达后再切回
   | 'ROLLED_BACK'; // 已回退到发布前自己在用的版本
 
 /** 批次状态 */
@@ -58,6 +65,10 @@ export interface ReleaseProgress {
   targetVersion: string;
   status: ReleaseStatus;
   paused: boolean;
+  /** 回退请求到达时发布所处阶段：进行中(RUNNING/PAUSED) 或 已完成(COMPLETE) 或已回退(ROLLED_BACK) */
+  rollbackRequestedAtStatus: ReleaseStatus | null;
+  /** 本次发布生效的切换栅栏值（记录级，回退时每个服务各拿一个更大的值） */
+  fence: number;
   batchOrder: string[];
   batches: {
     batch: string;

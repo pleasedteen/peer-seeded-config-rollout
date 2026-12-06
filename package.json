@@ -9,6 +9,7 @@
   "scripts": {
     "fixtures": "node --no-warnings src/cli/generate-fixtures.ts",
     "test": "node --no-warnings src/cli/demo.ts",
+    "faults": "node --no-warnings src/cli/fault-demo.ts",
     "demo": "node --no-warnings src/cli/demo.ts",
     "typecheck": "tsc --noEmit",
     "source": "node --no-warnings src/source/source.ts",

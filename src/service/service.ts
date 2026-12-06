@@ -46,6 +46,10 @@ class LocalService {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         version TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS fence (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        value INTEGER NOT NULL
+      );
     `);
   }
 
@@ -60,6 +64,58 @@ class LocalService {
   private activeVersion(): string | null {
     const row = this.store.get<{ version: string }>('SELECT version FROM active WHERE id = 1');
     return row?.version ?? null;
+  }
+
+  /**
+   * 本地切换栅栏。所有带 fence 的切换请求必须严格大于当前栅栏值才被接受，
+   * 服务端会把栅栏抬到该值。回退请求用更大的值，从而让迟到的旧切换失效。
+   * 默认 0：老数据（未写入 fence 行）没有栅栏限制。
+   */
+  private fenceValue(): number {
+    const row = this.store.get<{ value: number }>('SELECT value FROM fence WHERE id = 1');
+    return row?.value ?? 0;
+  }
+
+  /** 原子地抬高栅栏并切换版本（单事务，栅栏比较与写入不可分割） */
+  private async switchIfFenced(
+    version: string,
+    fence: number,
+  ): Promise<{ ok: boolean; fence: number }> {
+    let ok = false;
+    let current = 0;
+    if (fence <= 0) {
+      // 未携带栅栏（夹具/手工运维）：只有在本地从未进入过栅栏保护时才允许
+      await this.store.tx(() => {
+        current = this.fenceValue();
+        if (current > 0) return;
+        this.store.run(
+          'INSERT INTO active (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version',
+          version,
+        );
+        ok = true;
+      });
+      return { ok, fence: current };
+    }
+    await this.store.tx(() => {
+      current = this.fenceValue();
+      if (fence <= current) {
+        // 同一栅栏重复下发且目标就是当前版本：幂等重放，成功返回；
+        // 其它更小/相等的栅栏一律视为过期切换。
+        ok = fence === current && this.activeVersion() === version;
+        return;
+      }
+      this.store.run(
+        'INSERT INTO active (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version',
+        version,
+      );
+      this.store.run(
+        'INSERT INTO fence (id, value) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value',
+        fence,
+      );
+      current = fence;
+      ok = true;
+    });
+    return { ok, fence: current };
   }
 
   private blobPath(hash: string): string {
@@ -127,6 +183,7 @@ class LocalService {
       activeBlobs: activeManifest
         ? activeManifest.blobs.map((b) => ({ path: b.path, hash: b.hash }))
         : [],
+      fence: this.fenceValue(),
     };
   }
 
@@ -215,15 +272,19 @@ class LocalService {
     });
 
     /**
-     * 控制器驱动的主操作：给出版本清单 + 候选来源，服务自行补齐资源后激活。
-     * 幂等：资源已齐 / 已是该版本时直接返回成功。
+     * 控制器驱动的切换：给出版本清单 + 候选来源 + 栅栏值，服务自行补齐资源后
+     * 在单个事务内做栅栏比较与版本切换。栅栏值小于等于本地已落库值时拒绝切换，
+     * 用来挡掉迟到/重送的旧切换（例如已确认回退之后）。资源准备与回退无关，
+     * 缺失资源仍会被本地拉取以便后续批次使用。
      */
     router.add('POST', '/pull-and-activate', async (req, res) => {
       const body = (await readJsonBody(req)) as {
         manifest: VersionManifest;
         sources: string[];
+        fence?: number;
       };
       const { manifest, sources } = body;
+      const fence = typeof body.fence === 'number' ? body.fence : 0;
       if (!manifest?.version || !Array.isArray(manifest.blobs) || !Array.isArray(sources)) {
         return sendJson(res, 400, { error: 'manifest and sources[] required' });
       }
@@ -238,28 +299,45 @@ class LocalService {
       }
       await this.putManifest(manifest);
       const before = this.activeVersion();
-      this.store.run(
-        'INSERT INTO active (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version',
-        manifest.version,
-      );
+      const switchResult = await this.switchIfFenced(manifest.version, fence);
       const after = this.state();
+      if (!switchResult.ok) {
+        log(
+          this.id,
+          `fenced switch to ${manifest.version} rejected (fence ${fence} <= ${switchResult.fence}); staying at ${before ?? '∅'}`,
+        );
+        return sendJson(res, 409, {
+          ok: false,
+          fenced: true,
+          fetchedHashes: missing,
+          activeVersion: after.activeVersion,
+          fence: after.fence,
+          state: after,
+          error: `stale fence ${fence} <= ${switchResult.fence}`,
+        });
+      }
       log(
         this.id,
         before === manifest.version
-          ? `activate ${manifest.version} (already active, idempotent)`
-          : `switched ${before ?? '∅'} -> ${manifest.version}`,
+          ? `activate ${manifest.version} (already active, idempotent, fence ${fence})`
+          : `switched ${before ?? '∅'} -> ${manifest.version} (fence ${fence})`,
       );
       sendJson(res, 200, {
         ok: true,
         fetchedHashes: missing,
         activeVersion: after.activeVersion,
+        fence: after.fence,
         state: after,
       });
     });
 
-    /** 回退：激活本服务此前存过的旧版本清单（blob 不做 GC，离线也可回退） */
+    /**
+     * 回退/切换：激活本服务此前存过的旧版本清单（blob 不做 GC，离线也可回退）。
+     * 回退请求必须携带一个更大的栅栏值；它能覆盖所有更小（含旧的）切换请求。
+     */
     router.add('POST', '/activate', async (req, res) => {
-      const body = (await readJsonBody(req)) as { version: string };
+      const body = (await readJsonBody(req)) as { version: string; fence?: number };
+      const fence = typeof body.fence === 'number' ? body.fence : 0;
       const manifest = this.manifest(body.version);
       if (!manifest) {
         return sendJson(res, 404, { error: `manifest ${body.version} not stored on service` });
@@ -271,12 +349,44 @@ class LocalService {
         return sendJson(res, 409, { error: 'rollback blobs missing', missing });
       }
       const before = this.activeVersion();
-      this.store.run(
-        'INSERT INTO active (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version',
-        body.version,
-      );
-      log(this.id, `rollback switch ${before ?? '∅'} -> ${body.version}`);
-      sendJson(res, 200, { ok: true, activeVersion: this.activeVersion() });
+      const switchResult = await this.switchIfFenced(body.version, fence);
+      if (!switchResult.ok) {
+        log(
+          this.id,
+          `fenced activate to ${body.version} rejected (fence ${fence} <= ${switchResult.fence})`,
+        );
+        return sendJson(res, 409, {
+          ok: false,
+          fenced: true,
+          activeVersion: this.activeVersion(),
+          fence: switchResult.fence,
+        });
+      }
+      log(this.id, `switch ${before ?? '∅'} -> ${body.version} (fence ${fence})`);
+      sendJson(res, 200, { ok: true, activeVersion: this.activeVersion(), fence: switchResult.fence });
+    });
+
+    /**
+     * 仅抬高栅栏、不切换版本。用于发布前没有生效版本的服务：回退时也要
+     * 让迟到的旧切换失效。栅栏只能抬高，不会降低。
+     */
+    router.add('POST', '/fence', async (req, res) => {
+      const body = (await readJsonBody(req)) as { fence?: number };
+      const fence = typeof body.fence === 'number' ? body.fence : 0;
+      const result = await this.store.tx(() => {
+        const current = this.fenceValue();
+        if (fence <= current) return { ok: false, fence: current };
+        this.store.run(
+          'INSERT INTO fence (id, value) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value',
+          fence,
+        );
+        return { ok: true, fence };
+      });
+      if (!result.ok) {
+        return sendJson(res, 409, { ok: false, fenced: true, fence: result.fence });
+      }
+      log(this.id, `fence raised to ${fence}`);
+      sendJson(res, 200, { ok: true, fence: result.fence, activeVersion: this.activeVersion() });
     });
 
     /** 运维/夹具用：直接推送一份 blob（内容寻址，自带哈希校验） */

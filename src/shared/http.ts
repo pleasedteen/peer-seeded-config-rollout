@@ -108,17 +108,20 @@ export function listen(server: Server, port: number): Promise<void> {
   });
 }
 
-/** 对 baseUrl 发起 JSON HTTP 请求；网络/非 2xx 一律抛错，由调用方重试 */
+/** 对 baseUrl 发起 JSON HTTP 请求；网络/非 2xx 一律抛错，由调用方重试。
+ *  timeoutMs > 0 时用 AbortSignal 限时，避免单台服务卡死拖住整个编排循环。 */
 export async function httpJson(
   method: string,
   baseUrl: string,
   path: string,
   body?: unknown,
+  timeoutMs = 0,
 ): Promise<any> {
   const res = await fetch(baseUrl.replace(/\/$/, '') + path, {
     method,
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
+    ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
   const text = await res.text();
   const parsed = text.length > 0 ? JSON.parse(text) : {};
@@ -126,7 +129,8 @@ export async function httpJson(
     const err = new Error(
       `${method} ${path} -> ${res.status}: ${(parsed as { error?: string }).error ?? text}`,
     );
-    (err as Error & { status: number }).status = res.status;
+    (err as Error & { status: number; body: unknown }).status = res.status;
+    (err as Error & { status: number; body: unknown }).body = parsed;
     throw err;
   }
   return parsed;
@@ -136,8 +140,11 @@ export async function httpJson(
 export async function httpGetBuffer(
   baseUrl: string,
   path: string,
+  timeoutMs = 0,
 ): Promise<{ data: Buffer; status: number }> {
-  const res = await fetch(baseUrl.replace(/\/$/, '') + path);
+  const res = await fetch(baseUrl.replace(/\/$/, '') + path, {
+    ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+  });
   const data = Buffer.from(await res.arrayBuffer());
   return { data, status: res.status };
 }
