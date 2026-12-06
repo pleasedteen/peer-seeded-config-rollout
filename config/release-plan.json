@@ -18,7 +18,8 @@
     {
       "batch": "batch-3",
       "serviceIds": [
-        "svc-5"
+        "svc-5",
+        "svc-6"
       ]
     }
   ]

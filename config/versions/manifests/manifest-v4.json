@@ -1,0 +1,25 @@
+{
+  "version": "v4",
+  "blobs": [
+    {
+      "path": "config/app.yaml",
+      "hash": "37ea20eddfa642747ef9a547e29846848a1e1859f2057014668ce3279bc3bac8",
+      "size": 4096
+    },
+    {
+      "path": "config/db.yaml",
+      "hash": "a2ea524ac71d0ff647d69416c35970190d49856ec4623a8ecb0084320ca42794",
+      "size": 4096
+    },
+    {
+      "path": "features/feature-c.conf",
+      "hash": "8587326b3b008785b5337068d3d1e1d2de29bb5ff1b61b30316e78818c76c191",
+      "size": 16384
+    },
+    {
+      "path": "features/feature-d.conf",
+      "hash": "841eec2894296dfa86e47af713f5799354cd7dde5cdae766b32ffeab897be1a4",
+      "size": 16384
+    }
+  ]
+}

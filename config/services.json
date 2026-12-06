@@ -28,5 +28,11 @@
     "baseUrl": "http://127.0.0.1:8205",
     "initialVersion": "v1",
     "dataDir": "data/svc-5"
+  },
+  {
+    "id": "svc-6",
+    "baseUrl": "http://127.0.0.1:8206",
+    "initialVersion": null,
+    "dataDir": "data/svc-6"
   }
 ]

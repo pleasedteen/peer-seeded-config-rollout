@@ -6,9 +6,9 @@
  *   config/release-plan.json            示例目标版本与批次顺序
  *
  * 资源复用关系（按内容哈希）：
- *   app.yaml 三个版本完全相同；db.yaml 三个版本完全相同
- *   => 所有初始服务都已持有，发布 v3 时按内容复用，版本源零传输
- *   feature-a / feature-b 是 v3 新增资源，需要补齐
+ *   app.yaml / db.yaml 四个版本完全相同
+ *   => 所有初始服务都已持有，发布 v3/v4 时按内容复用，版本源零传输
+ *   feature-a / feature-b 是 v3 新增资源，feature-c / feature-d 是 v4 新增资源，需要补齐
  */
 import { mkdir, writeFile, readdir, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -51,6 +51,16 @@ const FEATURE_B = blobContent(
   'feature:\n  id: B\n  enabled: true\n  requires: [feature-a]\n',
   16384,
 );
+const FEATURE_C = blobContent(
+  'feature-c.conf',
+  'feature:\n  id: C\n  enabled: true\n  rollout: batch\n',
+  16384,
+);
+const FEATURE_D = blobContent(
+  'feature-d.conf',
+  'feature:\n  id: D\n  enabled: true\n  requires: [feature-c]\n',
+  16384,
+);
 
 function manifestOf(version: string, files: [string, Buffer][]): VersionManifest {
   const blobs: BlobInfo[] = files.map(([path, data]) => ({
@@ -79,6 +89,13 @@ const VERSIONS: Record<string, [string, Buffer][]> = {
     ['features/feature-a.conf', FEATURE_A],
     ['features/feature-b.conf', FEATURE_B],
   ],
+  // v4 带有全新 blob（feature-c/d）：用于制造“切换请求在途”的慢速拉取场景
+  'v4': [
+    ['config/app.yaml', APP_YAML],
+    ['config/db.yaml', DB_YAML],
+    ['features/feature-c.conf', FEATURE_C],
+    ['features/feature-d.conf', FEATURE_D],
+  ],
 };
 
 async function main(): Promise<void> {
@@ -106,13 +123,16 @@ async function main(): Promise<void> {
     );
   }
 
-  // 现场五台服务，起始配置各不相同（v1 / v2），端口与数据目录固定
-  const services: (ServiceRegistryEntry & { initialVersion: string; dataDir: string })[] = [
+  // 现场六台服务：svc-1..5 起始配置各不相同（v1 / v2）；
+  // svc-6 起始没有任何生效版本（initialVersion=null），用于验证
+  // “回退时原先没有生效版本的服务恢复为空”
+  const services: (ServiceRegistryEntry & { initialVersion: string | null; dataDir: string })[] = [
     { id: 'svc-1', baseUrl: 'http://127.0.0.1:8201', initialVersion: 'v1', dataDir: 'data/svc-1' },
     { id: 'svc-2', baseUrl: 'http://127.0.0.1:8202', initialVersion: 'v2', dataDir: 'data/svc-2' },
     { id: 'svc-3', baseUrl: 'http://127.0.0.1:8203', initialVersion: 'v1', dataDir: 'data/svc-3' },
     { id: 'svc-4', baseUrl: 'http://127.0.0.1:8204', initialVersion: 'v2', dataDir: 'data/svc-4' },
     { id: 'svc-5', baseUrl: 'http://127.0.0.1:8205', initialVersion: 'v1', dataDir: 'data/svc-5' },
+    { id: 'svc-6', baseUrl: 'http://127.0.0.1:8206', initialVersion: null, dataDir: 'data/svc-6' },
   ];
   await writeFile(join(ROOT, 'services.json'), JSON.stringify(services, null, 2) + '\n');
 
@@ -121,7 +141,7 @@ async function main(): Promise<void> {
     batchOrder: [
       { batch: 'batch-1', serviceIds: ['svc-1', 'svc-2'] },
       { batch: 'batch-2', serviceIds: ['svc-3', 'svc-4'] },
-      { batch: 'batch-3', serviceIds: ['svc-5'] },
+      { batch: 'batch-3', serviceIds: ['svc-5', 'svc-6'] },
     ],
   };
   await writeFile(join(ROOT, 'release-plan.json'), JSON.stringify(plan, null, 2) + '\n');

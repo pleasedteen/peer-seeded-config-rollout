@@ -91,9 +91,14 @@ export class Router {
         await route.handler(req, res, url, params);
       } catch (err) {
         if (!res.headersSent) {
-          sendJson(res, 500, {
-            error: err instanceof Error ? err.message : 'internal error',
-          });
+          const status = (err as { status?: unknown }).status;
+          sendJson(
+            res,
+            typeof status === 'number' && status >= 400 && status < 600 ? status : 500,
+            {
+              error: err instanceof Error ? err.message : 'internal error',
+            },
+          );
         }
       }
       return;

@@ -164,6 +164,7 @@ class Controller {
               serviceId: s.service_id,
               status: s.status as ReleaseServiceStatus,
               activeVersion: s.active_version,
+              baselineVersion: s.baseline_version,
               missingHashes: [...targetHashes].filter((h) => !held.has(h)),
             };
           }),

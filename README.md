@@ -2,7 +2,8 @@
 
 面向一组独立运行的本地服务的分批发布系统。版本源从项目自带的本地目录提供配置，
 资源按内容（SHA-256）寻址；支持服务间互传补齐、批次门控、暂停/恢复、控制进程
-重启接续，以及版本源离线时的发布与回退。
+重启接续，以及版本源离线时的发布与回退（含部分生效回退、空基线恢复为空、
+回退栅栏防旧请求、新发布后拒绝旧回退）。
 
 运行时**零第三方依赖**：仅使用 Node.js 内置能力（`node:http`、`node:sqlite`、
 原生 TypeScript 类型擦除）。`node_modules` 里只有类型检查用的 TypeScript。
@@ -25,15 +26,20 @@
 | 控制进程重启后接着原进度跑 | 全部编排状态在 SQLite；引擎循环无状态，重启后从库中重建并继续 |
 | 重启前暂停的仍保持暂停 | `paused` 落库，重启不重置 |
 | 下次发布前可回退；部分生效、源离线也能回退 | 每台服务记录发布前实际版本为基线；回退只在本机切回旧清单，blob 不 GC，全程不访问版本源 |
+| 原先没有生效版本的服务，回退后恢复为空 | 基线允许为 `null`；服务端 `POST /activate {version:null}` 清空生效版本，回退循环同样以其确认落库为准 |
+| 回退受理后：旧切换请求在途、控制器重启、源离线，也要完成 | `ROLLING_BACK` 持久化，引擎重启接续；回退路径不碰版本源；服务暂离则无限重试直到确认 |
+| 旧请求的迟到结果不能覆盖回退进度 | 控制器侧结果落库统一走 `applyIfReleaseLive` 守卫（事务内重查发布状态，非 RUNNING/PAUSED 一律丢弃） |
+| 回退完成后不能把服务切回目标版本 | 服务端持久化“回退栅栏”高水位：回退确认时抬升，`pull-and-activate` 在激活前的同步临界区检查，`releaseId ≤ 栅栏` 一律 409 |
+| 新发布开始后，拒绝旧发布的回退请求 | `requestRollback` 只允许最新一次发布；存在更新发布即 409，避免改动新发布进度与现场配置 |
 
 ## 目录结构
 
 ```
 config/
   versions/
-    manifests/manifest-<v>.json   版本清单（逻辑路径 + sha256 + 大小）
+    manifests/manifest-<v>.json   版本清单（逻辑路径 + sha256 + 大小），v1–v4
     blobs/<sha256>                内容寻址的资源文件
-  services.json                   现场服务注册表（5 台，起始 v1/v2 混合）
+  services.json                   现场服务注册表（6 台，v1/v2 混合 + svc-6 无生效版本）
   release-plan.json               示例目标版本与三批顺序
 src/
   shared/                         协议类型、HTTP 工具、SQLite 封装、发布引擎
@@ -60,16 +66,21 @@ npm install        # 可选，仅类型检查依赖；运行演示本身不需�
 npm test           # 等价于 node --no-warnings src/cli/demo.ts
 ```
 
-该命令在本机约 **10 秒**完成（预算 80 秒，依赖安装时间另计），自动：
+该命令在本机约 **20 秒**完成（预算 80 秒，依赖安装时间另计），自动：
 
-1. 生成夹具并拉起 1 个版本源 + 5 台服务 + 1 个控制器（7 个进程）
-2. 播种为 v1/v2 混合起始状态
+1. 生成夹具并拉起 1 个版本源 + 6 台服务 + 1 个控制器（8 个进程）
+2. 播种为 v1/v2 混合起始状态（svc-6 保持无生效版本）
 3. 创建指向 v3 的三批发布，先放行首批再暂停，验证暂停语义
 4. 杀死版本源，验证“合起来有齐、单台没有整套”，离线靠服务互传完成发布
 5. 校验完整配置读取的一致性与可重复性
-6. 离线回退到各自发布前版本
-7. 验证源离线时拒绝创建发布、控制器重启后保持暂停并接续完成、再次回退
-8. 输出 19 项 `✅/❌` 检查与汇总，全部通过退出码为 0
+6. 离线回退：逐台恢复发布前实际版本，svc-6 恢复为空
+7. 验证源离线时拒绝创建发布、控制器重启后保持暂停并接续完成、二次回退
+8. 逆境回退：慢速源制造“部分生效 + 切换请求在途”，回退受理后杀源、杀控制器、
+   停一台服务，重启控制器后回退仍完成；迟到的旧切换请求被服务端回退栅栏拒绝
+9. 新发布开始后，旧发布（已完成/已回退）的回退请求均被 409 拒绝，新发布与现场不受影响
+10. 两次“回退核验对照”：把控制器的回退进度与逐台直接读取的生效版本、
+    配置内容哈希逐台比对，输出人读对照表
+11. 输出 32 项 `✅/❌` 检查与汇总，全部通过退出码为 0
 
 子进程日志默认静默（仅异常退出时打印尾部日志）；需要观察逐 blob 传输等
 细节时加 `VERBOSE=1 npm test`。
@@ -84,8 +95,8 @@ npm run fixtures
 node --no-warnings src/source/source.ts --port=8101 --root=config/versions \
   --max-concurrent=1 --delay-ms=120
 
-# 2. 五台本地服务（各用独立 data 目录）
-for i in 1 2 3 4 5; do
+# 2. 六台本地服务（各用独立 data 目录）
+for i in 1 2 3 4 5 6; do
   node --no-warnings src/service/service.ts --id=svc-$i --port=820$i --data-dir=data/svc-$i &
 done
 
@@ -94,7 +105,7 @@ node --no-warnings src/cli/controller.ts --port=8080 \
   --data-dir=data/controller --source=http://127.0.0.1:8101 \
   --registry=config/services.json
 
-# 4. 播种起始版本（v1/v2）
+# 4. 播种起始版本（v1/v2；svc-6 无 initialVersion，保持无生效版本）
 node --no-warnings src/cli/seed.ts --source=http://127.0.0.1:8101 \
   --services=config/services.json
 ```
@@ -135,15 +146,16 @@ node --no-warnings src/cli/controller.ts --port=8080 \
 | `GET  /services/:id/config` | 透传读取服务当前生效版本的完整配置 |
 | `POST /releases` | 创建发布 `{targetVersion, batchOrder:[{batch, serviceIds}]}` |
 | `GET  /releases` / `GET /releases/:id` | 发布列表 / 详细进度（含事件流与实时缺失哈希） |
-| `POST /releases/:id/pause` `/resume` `/rollback` | 暂停、恢复、回退 |
-| 服务端 `POST /pull-and-activate` | 给清单+候选来源，服务自行补 blob 并原子激活（幂等） |
+| `POST /releases/:id/pause` `/resume` `/rollback` | 暂停、恢复、回退（回退仅受理最新发布；旧发布返回 409） |
+| 服务端 `POST /pull-and-activate` | 给清单+候选来源+`releaseId`，服务自行补 blob 并原子激活（幂等；已回退发布的迟到请求被栅栏拒绝，409） |
+| 服务端 `POST /activate` | 回退专用：`{version, releaseId}` 切回本机旧清单并抬升回退栅栏；`version:null` 清空生效版本（恢复为空） |
 | 服务端 `GET  /blobs/:hash` | P2P 资源出口 |
 | 版本源 `GET /manifests/:version`、`GET /blobs/:hash`、`GET /stats` | 清单、资源、带宽统计 |
 
 ## 关键设计说明
 
-- **内容寻址与复用**：资源身份是 sha256。v1/v2/v3 共享的 `app.yaml`、`db.yaml`
-  在所有服务上早已持有，发布到 v3 时这两份 blob 零传输；版本源 `/stats` 可验证。
+- **内容寻址与复用**：资源身份是 sha256。v1–v4 共享的 `app.yaml`、`db.yaml`
+  在所有已播种服务上早已持有，发布时这两份 blob 零传输；版本源 `/stats` 可验证。
 - **P2P 补源顺序**：控制器每轮先探测可达服务及其持有集合，只把“确实持有缺失
   blob”的服务列为候选，版本源作为最后兜底；源离线时候选列表自动只剩 P2P。
 - **批次门**：批次有 `WAITING/PREPARING/READY/EFFECTIVE` 四态。放行决定资源准备
@@ -152,9 +164,21 @@ node --no-warnings src/cli/controller.ts --port=8080 \
   清单并逐文件校验哈希，任何时刻读到的都是某个完整版本。
 - **重启接续**：引擎不保留内存态进度，每轮 tick 以服务真实 `/state` 为准做
   reconcile，因此控制器被杀/重启后行为与未中断一致，暂停位也从库中恢复。
-- **离线回退**：发布创建时逐台记录基线版本；服务不做 blob GC，旧版本清单与资源
-  一直在本机。回退路径不需要版本源，部分生效时未切换的服务切回基线、已切换的
-  同样切回，最终每台都恢复发布前自己实际在用的版本。
+- **离线回退**：发布创建时逐台记录基线版本（无生效版本记 `null`）；服务不做 blob GC，
+  旧版本清单与资源一直在本机。回退路径不需要版本源：部分生效时未切换的服务切回
+  基线、已切换的同样切回、基线为空的清空生效版本，最终每台都恢复发布前自己实际
+  在用的版本（或为空）。
+- **回退栅栏**：每台服务持久化 `fenced_release_id` 高水位。回退循环逐台调用
+  `POST /activate {version, releaseId}`，服务在同一事务里抬升栅栏并切换/清空，
+  控制器收到确认后才把该台标记为 `ROLLED_BACK`——因此“回退完成 ⇒ 每台都已栅栏化”。
+  `pull-and-activate` 在激活写入前的同步临界区（检查与写之间无 await，单线程天然
+  串行）校验 `releaseId ≤ 栅栏` 即 409，回退完成后任何迟到的旧切换请求都无法把
+  服务切回目标版本；新发布 id 更大，不受影响。
+- **迟到结果守卫**：控制器侧凡发布路径的结果落库（READY/ACTIVE），都在事务里
+  重查发布状态，仅 `RUNNING/PAUSED` 才应用；回退受理后在途 HTTP 完成的迟到写入
+  一律丢弃并记 `STALE_RESULT_DROPPED` 事件。
+- **回退受理范围**：只允许回退最新一次发布。新发布创建后，旧发布（无论已完成
+  还是已回退）的回退请求一律 409，不会改动新发布的进度与现场配置。
 
 ## 类型检查
 

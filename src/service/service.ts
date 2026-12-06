@@ -46,7 +46,27 @@ class LocalService {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         version TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        fenced_release_id INTEGER NOT NULL DEFAULT 0
+      );
     `);
+  }
+
+  /**
+   * 回退栅栏（持久化高水位）：发布 #N 在本服务完成回退确认后，
+   * 任何 releaseId ≤ N 的迟到切换请求一律拒绝。发布 id 由控制器单调递增分配，
+   * 因此新发布（id 更大）的切换请求不受影响。
+   */
+  private fencedReleaseId(): number {
+    const row = this.store.get<{ fenced_release_id: number }>(
+      'SELECT fenced_release_id FROM meta WHERE id = 1',
+    );
+    return row?.fenced_release_id ?? 0;
+  }
+
+  private isStaleSwitch(releaseId: unknown): releaseId is number {
+    return typeof releaseId === 'number' && releaseId <= this.fencedReleaseId();
   }
 
   private manifest(version: string): VersionManifest | undefined {
@@ -217,15 +237,24 @@ class LocalService {
     /**
      * 控制器驱动的主操作：给出版本清单 + 候选来源，服务自行补齐资源后激活。
      * 幂等：资源已齐 / 已是该版本时直接返回成功。
+     * 携带 releaseId 时受回退栅栏约束：该发布已在本服务回退的，一律拒绝（409），
+     * 保证回退受理后迟到的旧切换请求不能把服务切回目标版本。
      */
     router.add('POST', '/pull-and-activate', async (req, res) => {
       const body = (await readJsonBody(req)) as {
         manifest: VersionManifest;
         sources: string[];
+        releaseId?: number;
       };
-      const { manifest, sources } = body;
+      const { manifest, sources, releaseId } = body;
       if (!manifest?.version || !Array.isArray(manifest.blobs) || !Array.isArray(sources)) {
         return sendJson(res, 400, { error: 'manifest and sources[] required' });
+      }
+      // 早检查：已回退的发布直接拒绝，连拉取都不必做
+      if (this.isStaleSwitch(releaseId)) {
+        return sendJson(res, 409, {
+          error: `release #${releaseId} already rolled back on ${this.id}; stale switch request rejected`,
+        });
       }
       const held = new Set(
         this.store.all<{ hash: string }>('SELECT hash FROM blobs').map((r) => r.hash),
@@ -237,6 +266,13 @@ class LocalService {
         await Promise.all(missing.map((h) => this.fetchBlob(h, sources)));
       }
       await this.putManifest(manifest);
+      // 临界区：栅栏复查与激活写入之间没有任何 await，
+      // 单线程下与回退请求（/activate）天然串行，不存在交错窗口
+      if (this.isStaleSwitch(releaseId)) {
+        return sendJson(res, 409, {
+          error: `release #${releaseId} rolled back while fetching; activation refused on ${this.id}`,
+        });
+      }
       const before = this.activeVersion();
       this.store.run(
         'INSERT INTO active (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version',
@@ -257,26 +293,48 @@ class LocalService {
       });
     });
 
-    /** 回退：激活本服务此前存过的旧版本清单（blob 不做 GC，离线也可回退） */
+    /**
+     * 回退：激活本服务此前存过的旧版本清单（blob 不做 GC，离线也可回退）。
+     * version 为 null 表示“发布前没有生效版本”，直接清空生效版本（恢复为空）。
+     * 携带 releaseId 时在同一事务里抬升回退栅栏：确认回退后，该发布的
+     * 迟到切换请求一律被拒绝。
+     */
     router.add('POST', '/activate', async (req, res) => {
-      const body = (await readJsonBody(req)) as { version: string };
-      const manifest = this.manifest(body.version);
-      if (!manifest) {
-        return sendJson(res, 404, { error: `manifest ${body.version} not stored on service` });
+      const body = (await readJsonBody(req)) as { version: string | null; releaseId?: number };
+      if (body.version !== null && typeof body.version !== 'string') {
+        return sendJson(res, 400, { error: 'version (string|null) required' });
       }
-      const missing = manifest.blobs.filter(
-        (b) => !existsSync(this.blobPath(b.hash)),
-      );
-      if (missing.length > 0) {
-        return sendJson(res, 409, { error: 'rollback blobs missing', missing });
-      }
-      const before = this.activeVersion();
-      this.store.run(
-        'INSERT INTO active (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version',
-        body.version,
-      );
-      log(this.id, `rollback switch ${before ?? '∅'} -> ${body.version}`);
-      sendJson(res, 200, { ok: true, activeVersion: this.activeVersion() });
+      await this.store.tx(() => {
+        if (typeof body.releaseId === 'number') {
+          this.store.run(
+            `INSERT INTO meta (id, fenced_release_id) VALUES (1, ?)
+             ON CONFLICT(id) DO UPDATE SET fenced_release_id = MAX(fenced_release_id, excluded.fenced_release_id)`,
+            body.releaseId,
+          );
+        }
+        if (body.version === null) {
+          // 恢复为空：发布前本机没有生效版本
+          this.store.run('DELETE FROM active WHERE id = 1');
+          return;
+        }
+        const manifest = this.manifest(body.version);
+        if (!manifest) {
+          throw Object.assign(new Error(`manifest ${body.version} not stored on service`), {
+            status: 404,
+          });
+        }
+        const missing = manifest.blobs.filter((b) => !existsSync(this.blobPath(b.hash)));
+        if (missing.length > 0) {
+          throw Object.assign(new Error('rollback blobs missing'), { status: 409 });
+        }
+        this.store.run(
+          'INSERT INTO active (id, version) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version',
+          body.version,
+        );
+      });
+      const after = this.activeVersion();
+      log(this.id, `rollback switch -> ${after ?? '∅'} (fence=${this.fencedReleaseId()})`);
+      sendJson(res, 200, { ok: true, activeVersion: after });
     });
 
     /** 运维/夹具用：直接推送一份 blob（内容寻址，自带哈希校验） */

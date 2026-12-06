@@ -1,6 +1,6 @@
 import { Store } from './store.ts';
 import { httpJson } from './http.ts';
-import { nowIso } from './util.ts';
+import { nowIso, httpError } from './util.ts';
 import type {
   BatchStatus,
   ReleaseServiceStatus,
@@ -198,13 +198,30 @@ export class ReleaseEngine {
 
   /**
    * 回退本次发布：即使只生效了一部分、版本源离线也可执行。
-   * 每台服务只需切回发布前自己实际在用的版本，清单与 blob 发布前就在本机，
-   * 全程不访问版本源。
+   * 每台服务只需切回发布前自己实际在用的版本（没有生效版本的恢复为空），
+   * 清单与 blob 发布前就在本机，全程不访问版本源。
+   *
+   * 受理条件：只允许回退“最新一次”发布。新发布一旦创建，旧发布的回退
+   * 请求一律拒绝（409），避免改动新发布的进度与现场配置。
    */
   async requestRollback(releaseId: number): Promise<void> {
     const release = this.store.get<ReleaseRow>('SELECT * FROM releases WHERE id = ?', releaseId);
-    if (!release) throw new Error(`release #${releaseId} not found`);
-    if (release.status === 'ROLLED_BACK') throw new Error('release already rolled back');
+    if (!release) throw httpError(404, `release #${releaseId} not found`);
+    if (release.status === 'ROLLING_BACK') return; // 已受理，幂等
+    if (release.status === 'ROLLED_BACK') {
+      throw httpError(409, `release #${releaseId} already rolled back`);
+    }
+    const newer = this.store.get<{ id: number }>(
+      'SELECT id FROM releases WHERE id > ? ORDER BY id DESC LIMIT 1',
+      releaseId,
+    );
+    if (newer) {
+      throw httpError(
+        409,
+        `release #${newer.id} has already started; rollback of older release #${releaseId} is rejected ` +
+          'to protect the new release progress and live configuration',
+      );
+    }
     await this.store.tx(() => {
       this.store.run(
         "UPDATE releases SET status = 'ROLLING_BACK', updated_at = ? WHERE id = ?",
@@ -214,8 +231,26 @@ export class ReleaseEngine {
       this.event(
         releaseId,
         'ROLLBACK_STARTED',
-        'rollback requested; every service will restore its pre-release active version (source not required)',
+        'rollback requested; every service will restore its pre-release active version ' +
+          '(empty if none; source not required; in-flight switch requests are fenced)',
       );
+    });
+  }
+
+  /**
+   * 发布路径结果落库的统一守卫：在事务里重读发布状态，
+   * 仅仍处于 RUNNING/PAUSED 时才应用。回退受理后，在途旧请求
+   * 迟到的结果一律丢弃，不得覆盖回退进度。
+   */
+  private async applyIfReleaseLive(releaseId: number, apply: () => void): Promise<boolean> {
+    return await this.store.tx(() => {
+      const row = this.store.get<{ status: ReleaseStatus }>(
+        'SELECT status FROM releases WHERE id = ?',
+        releaseId,
+      );
+      if (!row || (row.status !== 'RUNNING' && row.status !== 'PAUSED')) return false;
+      apply();
+      return true;
     });
   }
 
@@ -297,6 +332,13 @@ export class ReleaseEngine {
     }
 
     // 5) 切换门：上一批全部生效后，下一批才能切换（首批资源备齐即可切）
+    //    进入本步前重读发布状态：准备期间若已受理回退，立即停止发放新切换请求
+    //    （在途请求的迟到结果由 applyIfReleaseLive 与服务端回退栅栏双重兜底）
+    const current = this.store.get<{ status: ReleaseStatus }>(
+      'SELECT status FROM releases WHERE id = ?',
+      release.id,
+    );
+    if (!current || (current.status !== 'RUNNING' && current.status !== 'PAUSED')) return;
     const fresh = this.store
       .all<BatchRow>('SELECT * FROM batches WHERE release_id = ? ORDER BY ord', release.id)
       .sort((a, b) => a.ord - b.ord);
@@ -398,11 +440,14 @@ export class ReleaseEngine {
       .map((b) => b.hash)
       .filter((h, i, arr) => arr.indexOf(h) === i && !held.has(h));
     if (missing.length === 0 && rs.status === 'PREPARING') {
-      this.store.run(
-        "UPDATE release_services SET status = 'READY' WHERE release_id = ? AND service_id = ?",
-        releaseId,
-        rs.service_id,
-      );
+      const applied = await this.applyIfReleaseLive(releaseId, () => {
+        this.store.run(
+          "UPDATE release_services SET status = 'READY' WHERE release_id = ? AND service_id = ?",
+          releaseId,
+          rs.service_id,
+        );
+      });
+      if (!applied) return; // 回退已受理，迟到结果丢弃
       rs.status = 'READY';
       this.event(releaseId, 'SERVICE_READY', `${rs.service_id} holds every target resource`);
       return;
@@ -430,6 +475,7 @@ export class ReleaseEngine {
       const result = (await httpJson('POST', self.baseUrl, '/pull-and-activate', {
         manifest,
         sources,
+        releaseId,
       })) as { fetchedHashes: string[]; activeVersion: string | null; state: ServiceState };
       const fetched = result.fetchedHashes ?? [];
       if (fetched.length > 0) {
@@ -445,18 +491,28 @@ export class ReleaseEngine {
       }
       const nowHeld = new Set(result.state.blobs.map((b) => b.hash));
       const hasAll = manifest.blobs.every((b) => nowHeld.has(b.hash));
-      if (hasAll && result.activeVersion === manifest.version) {
-        this.store.run(
-          "UPDATE release_services SET status = 'ACTIVE', active_version = ? WHERE release_id = ? AND service_id = ?",
-          result.activeVersion,
+      // 迟到结果的条件落库：仅在发布仍进行中时生效，回退受理后一律丢弃
+      const applied = await this.applyIfReleaseLive(releaseId, () => {
+        if (hasAll && result.activeVersion === manifest.version) {
+          this.store.run(
+            "UPDATE release_services SET status = 'ACTIVE', active_version = ? WHERE release_id = ? AND service_id = ?",
+            result.activeVersion,
+            releaseId,
+            rs.service_id,
+          );
+        } else if (hasAll) {
+          this.store.run(
+            "UPDATE release_services SET status = 'READY' WHERE release_id = ? AND service_id = ?",
+            releaseId,
+            rs.service_id,
+          );
+        }
+      });
+      if (!applied) {
+        this.event(
           releaseId,
-          rs.service_id,
-        );
-      } else if (hasAll) {
-        this.store.run(
-          "UPDATE release_services SET status = 'READY' WHERE release_id = ? AND service_id = ?",
-          releaseId,
-          rs.service_id,
+          'STALE_RESULT_DROPPED',
+          `${rs.service_id} late prepare result discarded: release no longer running`,
         );
       }
     } catch (err) {
@@ -492,6 +548,7 @@ export class ReleaseEngine {
         const result = (await httpJson('POST', svc.baseUrl, '/pull-and-activate', {
           manifest,
           sources,
+          releaseId: release.id,
         })) as { activeVersion: string | null };
         return { rs, activeVersion: result.activeVersion };
       }),
@@ -503,17 +560,32 @@ export class ReleaseEngine {
       }
       const { rs, activeVersion } = r.value;
       if (activeVersion === release.target_version) {
-        this.store.run(
-          "UPDATE release_services SET status = 'ACTIVE', active_version = ? WHERE release_id = ? AND service_id = ?",
-          activeVersion,
-          release.id,
-          rs.service_id,
-        );
+        // 迟到结果的条件落库：回退受理后不得覆盖回退进度
+        const applied = await this.applyIfReleaseLive(release.id, () => {
+          this.store.run(
+            "UPDATE release_services SET status = 'ACTIVE', active_version = ? WHERE release_id = ? AND service_id = ?",
+            activeVersion,
+            release.id,
+            rs.service_id,
+          );
+        });
+        if (!applied) {
+          this.event(
+            release.id,
+            'STALE_RESULT_DROPPED',
+            `${rs.service_id} late activation result discarded: release no longer running`,
+          );
+        }
       }
     }
   }
 
-  /** 回退循环：逐台切回基线版本，不访问版本源，失败无限重试直到全部完成 */
+  /**
+   * 回退循环：逐台切回基线版本（没有基线的恢复为空），不访问版本源，
+   * 失败无限重试直到全部完成。每台都以服务端确认为准：确认的同时
+   * 在服务上抬升回退栅栏，因此“回退完成 ⇒ 每台都已栅栏化”，
+   * 之后任何迟到的旧切换请求都会被服务拒绝。
+   */
   private async tickRollback(release: ReleaseRow): Promise<void> {
     const services = this.registry();
     const rServices = this.store.all<RServiceRow>(
@@ -528,11 +600,12 @@ export class ReleaseEngine {
         if (!svc) return;
         const baseline = rs.baseline_version;
         try {
-          if (baseline === null) {
-            // 发布前就没有生效版本的服务，本次也不应被切走过；直接标记
-          } else {
-            await httpJson('POST', svc.baseUrl, '/activate', { version: baseline });
-          }
+          // baseline 为 null 时服务端清空生效版本（恢复为空）；
+          // releaseId 用于在服务上设置回退栅栏
+          await httpJson('POST', svc.baseUrl, '/activate', {
+            version: baseline,
+            releaseId: release.id,
+          });
           this.store.run(
             "UPDATE release_services SET status = 'ROLLED_BACK', active_version = ? WHERE release_id = ? AND service_id = ?",
             baseline,

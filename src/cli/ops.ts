@@ -33,7 +33,7 @@ function renderProgress(p: ReleaseProgress): string {
     for (const s of batch.services) {
       lines.push(
         `    - ${s.serviceId.padEnd(6)} ${s.status.padEnd(11)} active=${s.activeVersion ?? '∅'} ` +
-          `missing=${s.missingHashes.length}`,
+          `baseline=${s.baselineVersion ?? '∅'} missing=${s.missingHashes.length}`,
       );
     }
   }

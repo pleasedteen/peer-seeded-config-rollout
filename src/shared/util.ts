@@ -20,6 +20,11 @@ export function nowIso(): string {
   return new Date().toISOString();
 }
 
+/** 携带 HTTP 状态码的错误：Router 会按 status 返回，而不是一律 500 */
+export function httpError(status: number, message: string): Error {
+  return Object.assign(new Error(message), { status });
+}
+
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }

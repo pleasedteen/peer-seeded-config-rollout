@@ -10,7 +10,7 @@ import { parseArgs, log } from '../shared/util.ts';
 import type { ServiceRegistryEntry, VersionManifest } from '../shared/protocol.ts';
 
 interface SeedEntry extends ServiceRegistryEntry {
-  initialVersion: string;
+  initialVersion: string | null;
   dataDir: string;
 }
 
@@ -22,6 +22,11 @@ async function main(): Promise<void> {
   ) as SeedEntry[];
 
   for (const svc of services) {
+    if (!svc.initialVersion) {
+      // 起始没有生效版本的服务：保持为空，用于验证回退时恢复为空
+      log('seed', `${svc.id} left without an active version (baseline ∅)`);
+      continue;
+    }
     const manifest = (await httpJson(
       'GET',
       source,

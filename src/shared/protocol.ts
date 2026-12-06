@@ -68,6 +68,8 @@ export interface ReleaseProgress {
       serviceId: string;
       status: ReleaseServiceStatus;
       activeVersion: string | null;
+      /** 发布创建时记录的“本机发布前实际在用版本”（回退基线），null 表示原先无生效版本 */
+      baselineVersion: string | null;
       missingHashes: string[];
     }[];
   }[];
